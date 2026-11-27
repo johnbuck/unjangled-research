@@ -1,0 +1,9 @@
+{
+  "version": "1.0",
+  "query": "regional microgrid adoption in coastal load pockets",
+  "mode": "deep",
+  "contested_facets": [
+    "capital cost trajectories for regional microgrids",
+    "reliability claims in field data"
+  ]
+}

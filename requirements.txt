@@ -1,0 +1,38 @@
+# Unjangled Research — optional tools reference
+#
+# This is NOT a pip requirements file. Nothing here is installed with pip;
+# do not run `pip install -r requirements.txt`. It is a comment-only list of
+# the optional tools and their install routes, matching the "Optional tools"
+# table in README.md.
+#
+# Core: Python 3.10+ standard library. textstat, pyphen and the CMU
+# Pronouncing Dictionary are vendored under vendor/ (see vendor/README.md),
+# so scripts/readability_check.py needs no install.
+#
+# Optional tools (none of these are Python packages):
+#
+# weasyprint — PDF output from the themed HTML report
+#   Install:  uv tool install weasyprint  (or: pipx install weasyprint)
+#             or the distro package second: pacman -S python-weasyprint,
+#             apt install weasyprint, brew install weasyprint
+#   Needs:    the Pango system library —
+#             https://doc.courtbouillon.org/weasyprint/stable/first_steps.html
+#   Without:  no PDF; the HTML report is the deliverable
+#   Used by:  reference/html-generation.md (Phase 8 PDF output)
+#
+# search-cli — multi-provider search aggregation (Brave, Serper, Exa,
+#   Jina, Firecrawl); optional, needs per-provider API keys
+#   Install:  brew install paperfoot/tap/search-cli
+#             (or: cargo install agent-search)
+#   Config:   search config set keys.[provider] YOUR_KEY, or a paid
+#             metasearch.sh login with: search login
+#   Without:  search uses the harness's built-in web search (the default)
+#   Repo:     https://github.com/paperfoot/search-cli
+#
+# LibreOffice or any .pptx viewer — opening and editing .pptx decks;
+#   LibreOffice also renders slides to PDF/PNG locally for deck QA
+#   Install:  brew install --cask libreoffice, or your distro's package
+#             (apt install libreoffice)
+#   Without:  the .pptx still opens in PowerPoint, Keynote or Google Slides;
+#             the self-contained HTML deck needs no viewer
+#   Used by:  reference/slide-decks.md (deck QA)

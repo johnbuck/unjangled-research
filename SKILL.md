@@ -1,0 +1,178 @@
+---
+name: unjangled-research
+description: Use when the user needs multi-source research with citation tracking, evidence persistence, and structured report generation. Triggers on "deep research", "comprehensive analysis", "research report", "compare X vs Y", "analyze trends", or "state of the art". Not for simple lookups, debugging, or questions answerable with 1-2 searches. The skill also composes slide decks — a self-contained animated HTML deck and an editable PowerPoint (.pptx) from the same slide list — from finished research, from an existing report, or from the user's own notes or outline; triggers on "slide deck", "slides", "presentation", "PowerPoint", ".pptx", "make a deck", or "turn this into slides". Also renders a themed HTML report and a PDF.
+---
+
+# Unjangled Research
+
+## Core Purpose
+
+Deliver citation-tracked research reports through a structured pipeline with evidence persistence, source identity management, claim-level verification, and progressive context management.
+
+**Autonomy Principle:** Autonomy begins after intake. Before any research or deck work, surface the options and let the operator choose ([intake.md](./reference/intake.md)) — or accept the choices the request already states. Once intake is answered, run independently to delivery: infer assumptions from context, stop only for blocking errors, and surface high-materiality assumptions explicitly in the Introduction and Methodology rather than silently defaulting.
+
+---
+
+## Available outputs
+
+The operator chooses what a run delivers; nothing is rendered that was not chosen at intake. The choices are made at [intake.md](./reference/intake.md) before any work starts. The available outputs: a markdown report (the primary source of truth, written on every research run), a themed HTML report, an HTML slide deck, an editable PowerPoint (.pptx) file, and a PDF. The report is the research output; decks are authored as a JSON slide list and rendered from it — from finished research, from an existing report, or from the user's own notes or outline, all covered in [slide-decks.md](./reference/slide-decks.md). Intake words used throughout: the format is the report's shape and length (one of five); the mode is the run's research effort (quick, standard, deep or ultradeep); the theme is the colors, fonts and optional logo a folder under `themes/` sets; the contested posture is describe (each side at its strongest, no winner picked) or verdict (the report also weighs in). A gate is an automated check an output must pass before delivery. The agent runs every command from the skill directory (the folder containing `scripts/` and `themes/`). Each run writes to its own run folder (the folder holding one run's outputs), and its run manifest (`run_manifest.json`) holds the run's recorded choices.
+
+| Output | When | Command |
+|---|---|---|
+| Markdown report | Every research run (the source of truth); the only delivered output when chosen alone | written in Phase 8, the final phase, which assembles the report (see Workflow Overview); no render command |
+| HTML report | When chosen at intake (the recommended reading copy) | `python3 scripts/render_report.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format]` |
+| HTML slide deck | When chosen at intake, or a deck request | `python3 scripts/render_deck.py --slides [deck.json]` — or `--report [report.md]` straight from a finished report |
+| PowerPoint (.pptx) | When chosen at intake, or an editable-slides request | `python3 scripts/render_pptx.py --slides [deck.json]` — or `--report [report.md]` straight from a finished report |
+| PDF | When chosen at intake; when `command -v weasyprint` prints nothing, reported as not produced, never silently dropped (see Phase 8 gates) | `command -v weasyprint`, then `weasyprint [report.html] [report.pdf]` — rendered from the gated HTML report |
+
+Theme QA gate on every rendered output (report, deck, .pptx): `python3 scripts/check_theme.py [report.html|deck.html|deck.pptx] [--theme <name|path>]` — must report 0 errors before that output is delivered. On a research run the deck and the .pptx are additional outputs, never a replacement for the report; a deck requested on its own needs no research run at all.
+
+`--out` is optional in every renderer. Omitted, each writes beside its input, under the input's stem, and prints the path it wrote: a report `report.md` renders to `report.html`; a deck from a slide list `deck.json` renders to `deck.html` and `deck.pptx`; a deck from a report or model renders to `<stem>_deck.html` and `<stem>_deck.pptx` (`report.md` → `report_deck.html`, `m.json` → `m_deck.html`). A default never overwrites the input.
+
+---
+
+## Step 0 — Intake
+
+Before ANY research or deck work begins, run the intake in [intake.md](./reference/intake.md): send the menu as one message, mark one recommendation per choice with a one-line reason, and wait for the operator's answer. A deck request with no research run (slide-deck paths B and C) uses the deck-only menu. A request that already states every choice makes the one-line confirmation the first text the agent writes in the run — after loading the skill and its references, before any work (init-run, search, file writes), with no narration before it — and records the choices with `--answered-by request`; the ordered steps, the exact confirmation template, and worked examples are in intake.md's [When every choice is already stated](./reference/intake.md#when-every-choice-is-already-stated) section. NO research phase, slide-list writing, or rendering starts until intake is answered — outputs, format, mode, theme, and contested posture are chosen at intake, not discovered mid-run. Running under an orchestrator with no person present follows intake.md's needs-input rule: return the block, stop, and let the orchestrator re-invoke with the choices stated.
+
+**Output location — asked once, remembered.** The first time a run or a deck needs a folder, run `python3 scripts/output_location.py run-dir --topic "[question]"`. It prints `{"dir": "<folder>/"}`: `<vault>/Research/[Topic]_[YYYYMMDD]/` when an Obsidian vault (the folder the Obsidian note-taking app keeps your notes in) is saved, `~/Documents/[Topic]_Research_[YYYYMMDD]/` when it is not. Exit 3 means no location is saved yet, or the saved vault vanished: ask the user once where their Obsidian vault is, or whether they have none, run `python3 scripts/output_location.py set --vault PATH` or `set --no-vault`, run `run-dir` again for the folder, and never ask again. `python3 scripts/output_location.py status` reports the saved choice at any time. Every run folder, research runs and decks alike, comes from this command. When nobody can be asked (an orchestrator stated every choice) and `run-dir` exits 3, run `run-dir --no-save-fallback` and use the `~/Documents/[Topic]_Research_[YYYYMMDD]/` folder it prints for this run only, without running `set`, so the first interactive run still asks; a folder the stated choices name wins.
+
+---
+
+## Slide decks
+
+When the user wants a deck, slides, a presentation, or a PowerPoint, follow [slide-decks.md](./reference/slide-decks.md) — the authoring guide. Three entry paths:
+
+- **Path A — a topic:** run the research pipeline first (Phases 1–8, the pipeline's numbered stages — see Workflow Overview), deliver the report, then make the deck from the finished research.
+- **Path B — an existing report from this skill:** export its slide plan as `deck.json` beside the report in its run folder (`python3 scripts/deck_spec.py --report [report.md] --out [run_dir]/deck.json`), edit the JSON (reorder, retitle, cut, add slides in any layout), render.
+- **Path C — the user's own notes, document, or outline:** write the slide list directly from their material — no research run; never add claims or numbers that are not in it.
+
+Every path ends the same way: render the outputs chosen at intake (`render_deck.py --slides`, `render_pptx.py --slides` — both when both were chosen), gate each with `check_theme.py` at 0 errors, look at the deck, fix the slide list (never the generated files), deliver.
+
+---
+
+## Decision Tree
+
+```
+Request Analysis
++-- Simple lookup? --> STOP: answer it with the harness's built-in web search
++-- Debugging? --> STOP: Use standard tools
++-- Deck / slides / PowerPoint request? --> slide-decks.md (reference/slide-decks.md)
+|   +-- Topic to research? --> Path A: research run first, then the deck
+|   +-- A report from this skill? --> Path B: export its plan, edit, render
+|   +-- The user's own notes/outline? --> Path C: write the slide list directly
++-- Complex analysis needed? --> CONTINUE
+
+Mode Selection
++-- Initial exploration --> quick (3 phases, 2-5 min)
++-- Standard research --> standard (6 phases, 5-10 min) [DEFAULT]
++-- Critical decision --> deep (8 phases, 10-20 min)
++-- Comprehensive review --> ultradeep (8+ phases, 20-45 min)
+```
+
+**Fallbacks for intake's optional items** (used only when the operator leaves them open): Technical query = technical audience. Comparison = balanced perspective. Trend = recent 1-2 years.
+
+**Mode and format are chosen at intake** (Step 0 — [intake.md](./reference/intake.md)). The Mode Selection tree above and the format tree in [format-selection.md](./references/format-selection.md) are the basis for the agent's recommendations, not decisions it makes alone. The two axes are independent: the format sets the report's length ([format-selection.md](./references/format-selection.md)); the mode sets the research effort — which phases run, how many searches, how many verification passes (Workflow Overview below).
+
+---
+
+## Workflow Overview
+
+| Phase | Name | Quick | Std | Deep | Ultra |
+|-------|------|-------|-----|------|-------|
+| 1 | SCOPE | Y | Y | Y | Y |
+| 2 | PLAN | - | Y | Y | Y |
+| 3 | RETRIEVE | Y | Y | Y | Y |
+| 4 | TRIANGULATE | - | Y | Y | Y |
+| 4.5 | OUTLINE REFINEMENT | - | Y | Y | Y |
+| 5 | SYNTHESIZE | - | Y | Y | Y |
+| 6 | CRITIQUE | - | - | Y | Y |
+| 7 | REFINE | - | - | Y | Y |
+| 8 | PACKAGE | Y | Y | Y | Y |
+
+**Note:** Phases 3-5 operate as an evidence loop per section (retrieve → evidence store → refine outline → draft → verify claims → delta-retrieve if needed), not as strict sequential gates.
+
+---
+
+## Execution
+
+**On invocation, load relevant reference files:**
+
+1. **Step 0 (intake, before anything else):** Load [intake.md](./reference/intake.md) — the menu, the asking rules, the no-person-present rule, and the choice recording
+2. **Phase 1-7:** Load [methodology.md](./reference/methodology.md) for detailed phase instructions
+3. **Phase 8 (Report):** Load [report-assembly.md](./reference/report-assembly.md) for progressive generation
+4. **HTML/PDF output:** Load [html-generation.md](./reference/html-generation.md)
+5. **Slide deck / PowerPoint output:** Load [slide-decks.md](./reference/slide-decks.md)
+6. **Quality checks:** Load [quality-gates.md](./reference/quality-gates.md)
+7. **Long reports (>18K words):** Load [continuation.md](./reference/continuation.md)
+
+**Templates:**
+- Report structure: [report_template.md](./templates/report_template.md) (default fallback)
+- HTML styling: themed renderer (`scripts/render_report.py`) with [themes/neutral/theme.json](./themes/neutral/theme.json) as the default theme — see [html-generation.md](./reference/html-generation.md)
+- **Format selection:** The format was chosen at intake (Step 0); before assembling the report, consult [format-selection.md](./references/format-selection.md) for that format's template from [references/report-templates/](./references/report-templates/). Use the default template only when no format-specific template matches.
+- **Citation density:** Cite the 1–2 most authoritative sources inline per sentence. Batch additional supporting sources at the paragraph or finding level, not per sentence. A sentence carrying 3+ bracketed references is unreadable to a human reader.
+
+**Scripts** (what each does and its flags — a reference, not a run order). The run order is the [Phase 8 gate chain](./reference/quality-gates.md#phase-8-gate-chain), the fixed sequence of automated checks a report clears before delivery; it includes numbering and claim support (every factual claim must have evidence backing it):
+- `python3 scripts/validate_report.py --report [path] --format [format] --manifest [run_dir]/run_manifest.json` — the run manifest enables the contested-facets gate (a facet is one sub-question of the topic, such as "who pays?"): if `contested_facets` is non-empty, the report must contain a Perspectives/Debate section covering every listed facet — pass the format chosen at intake via format-selection.md (`quick-brief` / `comparison` / `research-summary` / `comprehensive-report` / `discovery-catalog`); each format has its own required sections, word targets, and source floors. Omitting `--format` assumes comprehensive-report.
+- `python3 scripts/readability_check.py [report_path]` (**MANDATORY — run on EVERY report, every time, before HTML/PDF generation; never skip, no exceptions.** Uses the vendored `textstat` in `vendor/`; no install needed. Exit 0 = pass; exit 2 = warnings only, still a pass; exit 1 = fail; exit 3 = textstat unavailable (blocks delivery). Failures tell you exactly what to fix: pipeline-internals leakage → move narration to run manifest; citation density → 1-2 refs/sentence, batch the rest at paragraph level; sentence length / reading grade → split compound sentences, unchain appositive lists, prefer plain words)
+- `python3 scripts/verify_citations.py --report [path]`
+- `python3 scripts/verify_citations_v2.py --dir [run_dir]` (independent second network citation check)
+- `scripts/md_to_html.py` — markdown converter used internally by the render model (the structured data a renderer builds from the report before writing HTML); not a delivery step
+- `python3 scripts/render_report.py --report [path] --manifest [run_dir]/run_manifest.json --format [format]` — themed renderer; builds the render model in-process and writes a self-contained HTML report (`--theme <name|path>` overrides the default `neutral` theme; without `--out` it writes `<stem>.html` beside the report and prints the path)
+- `python3 scripts/verify_html.py --html [report.html] --md [report.md]` — post-render completeness gate: the rendered HTML must still hold every authored heading, line, citation, bibliography entry and link URL (exit 0 pass; exit 1 names each loss)
+- `python3 scripts/render_deck.py --slides [deck.json]` — themed HTML slide deck from an authored slide list; `--report [path] --manifest ... --format ...` renders straight from a finished report (`--theme <name|path>` as above); without `--out` it writes beside the input — `deck.json` → `deck.html`, a report or model → `<stem>_deck.html`; see [slide-decks.md](./reference/slide-decks.md) for authoring
+- `python3 scripts/render_pptx.py --slides [deck.json]` — native editable PowerPoint deck from the same slide list or report (`--theme <name|path>` as above); an additional output, never a replacement for the report; without `--out` it writes beside the input — `deck.json` → `deck.pptx`, a report or model → `<stem>_deck.pptx`
+- `python3 scripts/check_theme.py [report.html] [--theme <name|path>]` — theme QA gate on the rendered HTML and on `.pptx` decks; 0 errors required before delivery (exit 1 on any ERROR; exit 2 = the theme could not be loaded)
+
+**Phase 8 gates:** this file gives no Phase 8 order of its own — run the one canonical gate chain, numbering and claim support included, in the documented order with every gate's exit codes: [quality-gates.md](./reference/quality-gates.md#phase-8-gate-chain). Render and deliver only at 0 QA errors. Render and gate exactly the outputs recorded at intake (`intake.outputs` in `run_manifest.json`): a markdown-only run delivers report.md and skips steps 13-15 (the HTML render, render-completeness, and theme-QA gates); the deck, .pptx, and PDF are rendered only when chosen; before a chosen PDF is rendered the agent runs `command -v weasyprint`, and when it prints nothing the PDF is reported as not produced — the user is told the HTML report is the deliverable and the install route, and the run continues (a missing tool never fails the run). The install route: `uv tool install weasyprint` or `pipx install weasyprint` first, the distro package (`pacman -S python-weasyprint`, `apt install weasyprint`, `brew install weasyprint`) second, plus the Pango system library — https://doc.courtbouillon.org/weasyprint/stable/first_steps.html. Report the PDF path to the user; do not launch a viewer. When the run also includes a deck, follow [slide-decks.md](./reference/slide-decks.md) after the report passes its gate: author or export the slide list, render `render_deck.py` and (when chosen) `render_pptx.py`, and gate each at 0 errors. A deck with no research run (paths B and C) skips Phases 1-8 entirely and goes straight to the guide. The final message lists every delivered file and names any chosen output that could not be produced, with the reason.
+
+---
+
+## Scope Contract (Phase 1, comprehensive-report runs)
+
+The contested-facets sweep has one explicit trigger: the format chosen at intake is `comprehensive-report`. Every such run answers at planning: "which facets of this topic are actively disputed?" Record the answer with `python3 scripts/citation_manager.py set-contested-facets --dir [run_dir] --facet "[facet]"` (repeat `--facet` for each facet; `--none` records that no live disagreement was found — an auditable position, not a skipped question) — never edit `run_manifest.json` by hand; `null` means not recorded yet. Non-empty → follow `references/contested-topics.md`: steelman every facet, describe-only unless intake chose the verdict posture.
+
+## Output Contract
+
+**Required sections:** depend on the chosen format — see [format-selection.md](./references/format-selection.md) and the per-format table in [quality-gates.md](./reference/quality-gates.md). The default (comprehensive-report) requires:
+- Executive Summary (within format bounds)
+- Introduction (scope, methodology, assumptions)
+- Main Analysis (4-8 findings, 600-2,000 words each, cited)
+- Synthesis & Insights (patterns, implications)
+- Limitations & Caveats
+- Recommendations
+- Sources (COMPLETE - every citation, no placeholders; Bibliography accepted for older reports)
+- Methodology Appendix (epistemics only — never pipeline mechanics)
+
+**Output files (all to the run folder that `python3 scripts/output_location.py run-dir --topic "[question]"` prints — `<vault>/Research/[Topic]_[YYYYMMDD]/` with a saved Obsidian vault, `~/Documents/[Topic]_Research_[YYYYMMDD]/` without one):**
+- Markdown (primary source of truth)
+- `sources.jsonl` — stable source registry with canonical IDs
+- `evidence.jsonl` — append-only evidence store with quotes and locators (page, section or timestamp)
+- `claims.jsonl` — atomic claim ledger with support status (how well evidence backs it)
+- `run_manifest.json` — query, mode, format, assumptions, provider config, `qa_notes`, `contested_facets`, and the intake choices (`intake`: outputs, format, mode, theme, contested posture, audience, time window, answered_by, defaults_accepted)
+- `projects.jsonl` — discovery runs only: one row per candidate per `schemas/discovery_project.schema.json` (name, registry, tier, metrics with asOf dates); the report's comparison matrix renders FROM this file — never the reverse
+- HTML report (themed, self-contained — when chosen at intake; a markdown-only run delivers report.md and renders no HTML)
+- Slide deck (when chosen at intake or requested as its own job — author from research, a report, or the user's own notes per [slide-decks.md](./reference/slide-decks.md); the slide list is saved as `deck.json` in the same run folder, and a deck-only request gets its folder from `run-dir` the same way)
+- PowerPoint deck (when chosen at intake, editable .pptx, themed)
+- PDF (when chosen at intake and WeasyPrint is installed; written next to the HTML report — no script opens it)
+
+When `run-dir` exits 3 — no location saved yet, or the saved vault vanished — ask the user once for their Obsidian vault, or whether they have none, run `set --vault PATH` or `set --no-vault`, and never ask again (the full rule is in Step 0).
+
+**Delivery:** the final message lists every delivered file and names any chosen output that could not be produced, with the reason (a chosen PDF with WeasyPrint missing is reported as not produced, never silently dropped).
+
+**Quality standards:**
+- Sources at or above the chosen format's floor — 3 quick-brief / 5 research-summary / 6 comparison / 8 discovery-catalog / 10 comprehensive-report (the floors `validate_report.FORMATS` holds; validate_report warns below the floor, it does not fail) — and 3+ per major claim
+- All factual claims cited immediately [N] with evidence backing in `evidence.jsonl`
+- Claim-support verification mandatory: no unsupported factual claims pass delivery
+- No placeholders, no fabricated citations
+- Prose-first (>=80%), bullets sparingly
+
+---
+
+## When to Use / NOT Use
+
+**Search tool fallback:** `command -v search` first, else the harness's built-in web search tool — the full chain, page fetches included, is the [search fallback chain](./reference/methodology.md#search-fallback-chain) in methodology.md, and it lives only there. Record the provider the chain found with `init-run --search-provider`.
+
+**Use:** Comprehensive analysis, technology comparisons, state-of-the-art reviews, multi-perspective investigation, market analysis.
+
+**Do NOT use:** Simple lookups, debugging, 1-2 search answers, quick time-sensitive queries.
