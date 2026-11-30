@@ -353,7 +353,10 @@ class TestContestedFacets(unittest.TestCase):
 
     def test_facet_is_an_alias_of_contested_facet(self):
         """OB 2.13 sweep: --facet is the short spelling, matching
-        set-contested-facets; both names work alone and mixed."""
+        set-contested-facets; both names work alone and mixed. The help
+        block asserts only '--facet TEXT' because argparse prints
+        '--contested-facet TEXT, --facet TEXT' on Python 3.10-3.12 and
+        '--contested-facet, --facet TEXT' on 3.13+."""
         with tempfile.TemporaryDirectory() as d:
             run_cm('init-run', '--out-dir', d, '--query', 'x',
                    '--facet', 'alpha dispute', '--facet', 'beta dispute')
@@ -365,10 +368,9 @@ class TestContestedFacets(unittest.TestCase):
                    '--facet', 'beta dispute')
             self.assertEqual(self.load(d)['contested_facets'],
                              ['alpha dispute', 'beta dispute'])
-        with tempfile.TemporaryDirectory() as d:
-            r = run_cm_raw('init-run', '--help')
-            self.assertEqual(r.returncode, 0)
-            self.assertIn('--contested-facet, --facet TEXT', r.stdout)
+        r = run_cm_raw('init-run', '--help')
+        self.assertEqual(r.returncode, 0)
+        self.assertIn('--facet TEXT', r.stdout)
 
     def test_schema_accepts_empty_list(self):
         with tempfile.TemporaryDirectory() as d:
