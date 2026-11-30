@@ -2,6 +2,9 @@
 (no external src/href/@import/url references), esc() escapes HTML, the motif
 SVG carries no text elements, the rendered classes are fully renamed, and no
 file under skills/unjangled-research carries a trace of the engine's origin.
+The origin-trace walk skips nested git repositories — the public-cut child
+in public/ is a separate repo with its own suite — and a regression test
+proves that rule on a synthetic tree, without the private denylist.
 Origin and leak terms are read at runtime from the private, gitignored
 .leak-denylist — the repo root's, or the main checkout's root when this runs
 from a worktree — and both checks skip when that file is absent, so this
@@ -156,13 +159,16 @@ def test_output_classes_renamed():
         assert not hits, f"origin traces in demo {name}: denylist lines {hits}"
 
 
-def test_no_origin_traces():
-    """The skill is the repo root; process material around it (archived review
-    copies, benchmarks, planning docs, private research output, vendored libs)
-    is out of scope for debranding. Skipped when the denylist is absent."""
-    path = leak_denylist_path()
-    if path is None:
-        return
+def origin_trace_hits(root, denylist_path):
+    """Walk the tree at root and return denylist hits as (relpath, line)
+    pairs. The skill is the repo root; process material around it (archived
+    review copies, benchmarks, planning docs, private research output,
+    vendored libs) is out of scope for debranding. A directory carrying its
+    own .git is a separate checkout, not part of this tree: the leakguard
+    public-cut child at public/ (git-ignored here, exported to GitHub,
+    running its own suite) is skipped by that rule, and so is any future
+    nested clone — the rule reads the repository marker, never a folder
+    name."""
     skip = {"vendor", "__pycache__", "archive", "benchmarks",
             "_bmad-output", "_bmad", "bmad", "research"}
     # scripts/source_evaluator.py's credibility domain list and DOI resolver
@@ -172,8 +178,10 @@ def test_no_origin_traces():
     # are scanned in full. No term is named here.
     domain_literal = re.compile(r"""['"][a-z0-9.-]+\.(?:com|org|net|edu|gov)['"]""")
     hits = []
-    for dirpath, dirnames, filenames in os.walk(ROOT):
-        dirnames[:] = [x for x in dirnames if x not in skip and not x.startswith(".")]
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [x for x in dirnames
+                       if x not in skip and not x.startswith(".")
+                       and not os.path.exists(os.path.join(dirpath, x, ".git"))]
         for fn in filenames:
             if fn.startswith("."):
                 continue  # dot-files: the worktree .git pointer, the denylist itself
@@ -183,13 +191,65 @@ def test_no_origin_traces():
                     text = f.read()
             except (UnicodeDecodeError, IsADirectoryError):
                 continue
-            rel = os.path.relpath(file_path, ROOT)
+            rel = os.path.relpath(file_path, root)
             if rel == os.path.join("scripts", "source_evaluator.py"):
                 text = "\n".join(ln for ln in text.splitlines()
                                   if not domain_literal.search(ln))
-            for line in leak_hit_lines(text, path):
+            for line in leak_hit_lines(text, denylist_path):
                 hits.append((rel, line))
+    return hits
+
+
+def test_no_origin_traces():
+    """No file of the skill tree carries a trace of the engine's origin.
+    Nested checkouts — the public cut child in the main checkout — are
+    separate repositories with their own suites and are not scanned.
+    Skipped when the denylist is absent."""
+    path = leak_denylist_path()
+    if path is None:
+        return
+    hits = origin_trace_hits(ROOT, path)
     assert not hits, f"origin traces found (file, denylist line): {hits}"
+
+
+def test_origin_scan_skips_nested_repos_only():
+    """The nested-repository skip rule, proven without the private denylist
+    or a real public/ (onboarding backlog bug 2, 2026-11-30: the main
+    checkout's public/ mirror tripped the scan because the source_evaluator
+    exemption is keyed to the parent's own rel path). A synthetic term
+    planted inside a directory that carries its own .git — whatever the
+    directory is called — is not a hit, while the same term in a plain
+    folder named public, or in the outer tree, is a hit that names its
+    path."""
+    term = "zzorigintoken"
+    with tempfile.TemporaryDirectory() as d:
+        deny = os.path.join(d, ".leak-denylist")
+        with open(deny, "w", encoding="utf-8") as fh:
+            fh.write(f"{term}\n")
+        os.makedirs(os.path.join(d, "scripts"))
+        clean = os.path.join(d, "scripts", "plain.py")
+        with open(clean, "w", encoding="utf-8") as fh:
+            fh.write("# nothing to see\n")
+        # a nested checkout, deliberately not named public: an own .git
+        # marker plus a dirty mirror of the exempted file
+        nested = os.path.join(d, "cutchild")
+        os.makedirs(os.path.join(nested, "scripts"))
+        os.mkdir(os.path.join(nested, ".git"))
+        with open(os.path.join(nested, "scripts", "source_evaluator.py"),
+                  "w", encoding="utf-8") as fh:
+            fh.write(f"# {term}\n")
+        # a folder merely named public, with no .git of its own, is scanned
+        os.makedirs(os.path.join(d, "public"))
+        with open(os.path.join(d, "public", "note.md"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"mentions {term}\n")
+        assert sorted(origin_trace_hits(d, deny)) == [
+            (os.path.join("public", "note.md"), 1)]
+        with open(clean, "a", encoding="utf-8") as fh:
+            fh.write(f"# {term}\n")
+        assert sorted(origin_trace_hits(d, deny)) == [
+            (os.path.join("public", "note.md"), 1),
+            (os.path.join("scripts", "plain.py"), 1)]
 
 
 def test_default_out_path_names_and_refusal():
@@ -298,6 +358,7 @@ if __name__ == "__main__":
     test_motif_has_no_text_elements()
     test_output_classes_renamed()
     test_no_origin_traces()
+    test_origin_scan_skips_nested_repos_only()
     test_default_out_path_names_and_refusal()
     test_read_json_input_covers_every_bad_input()
-    print("all 9 render_lib tests ran and passed")
+    print("all 10 render_lib tests ran and passed")
