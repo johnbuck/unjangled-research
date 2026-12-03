@@ -155,6 +155,22 @@ blob = "d8c5ffd4f1abb43e74915e45312d4bd567f1ca22"
 
 [[exempt]]
 rule = "term:T0013"
+path = "themes/slate/fonts.css"
+reason = "accidental letter run inside embedded Lato font base64 (byte-parity twin of themes/neutral/fonts.css)"
+date = 2026-12-01
+expires = 2027-12-01
+blob = "d8c5ffd4f1abb43e74915e45312d4bd567f1ca22"
+
+[[exempt]]
+rule = "term:T0013"
+path = "themes/ink/fonts.css"
+reason = "accidental letter run inside embedded Lato font base64 (byte-parity twin of themes/neutral/fonts.css)"
+date = 2026-12-01
+expires = 2027-12-01
+blob = "d8c5ffd4f1abb43e74915e45312d4bd567f1ca22"
+
+[[exempt]]
+rule = "term:T0013"
 path = "tests/fixtures/render/fidelity_report_65ea2cd.html"
 reason = "chance match inside base64 font data in a frozen render fixture"
 date = 2026-11-19

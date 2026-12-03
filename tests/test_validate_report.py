@@ -12,7 +12,16 @@ Epic-first-run-docs entry 4.5: a '## ' heading inside a fenced code
 block (``` or ~~~, info strings allowed, closed or not) satisfies no
 required- or recommended-section check — the gate runs on
 bibliography.py's fence mask (the rule split_bibliography applies), so
-a fenced heading satisfies neither the gate nor inference."""
+a fenced heading satisfies neither the gate nor inference.
+The source-floor flip (E1-R1): a below-floor bibliography fails (exit 1)
+naming the count, the format and the floor; --allow-below-floor
+"<reason>" is the one escape — WARN, and with --manifest the reason is
+recorded in qa_notes (set when null, appended after '; ' otherwise);
+an empty reason exits 2; an at-floor run warns nothing and writes
+nothing. Story 7.3 (E7-R3): the record is recognised by its
+'below floor justified:' prefix, so a reason holding ';' is recorded
+once however many times the escape re-runs, and a re-run with another
+reason writes nothing — the first recorded reason stands."""
 import json
 import os
 import subprocess
@@ -685,6 +694,278 @@ def test_manifest_format_beats_cli_format():
         os.unlink(mpath)
 
 
+# --- The source-floor flip (E1-R1): fail, escape, record -------------
+
+def _floor_run(report="report_below_floor.md", fmt="comprehensive-report",
+               manifest=None, allow=None):
+    """validate_report on a below-floor fixture, with the escape flag
+    and an optional manifest (a real path: the escape's qa_notes write
+    lands in the manifest's own folder)."""
+    cmd = [sys.executable, SCRIPT, "--report", os.path.join(FIX, report),
+           "--format", fmt]
+    if manifest is not None:
+        cmd += ["--manifest", manifest]
+    if allow is not None:
+        cmd += ["--allow-below-floor", allow]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def _manifest_dir(qa_notes, fmt="comprehensive-report"):
+    """A temp run dir holding run_manifest.json (contested_facets
+    answered 'none', so no NOTE rides along; qa_notes always written,
+    null included, so 'set when null' and 'no write' are observable);
+    returns its path."""
+    tmp = tempfile.mkdtemp(prefix="floor_escape_")
+    mpath = os.path.join(tmp, "run_manifest.json")
+    manifest = {"version": "1.0", "query": "q", "mode": "deep",
+                "format": fmt, "contested_facets": [],
+                "qa_notes": qa_notes}
+    with open(mpath, "w") as f:
+        json.dump(manifest, f)
+    return mpath
+
+
+def _read_manifest(mpath):
+    with open(mpath) as f:
+        return json.load(f)
+
+
+def test_below_floor_fails_naming_count_format_floor():
+    """E1-R1: a below-floor bibliography fails (exit 1) with one error
+    naming the count, the format, the floor and the escape."""
+    r = _floor_run()
+    assert r.returncode == 1, r.stdout + r.stderr
+    items = error_items(r)
+    floor_errors = [i for i in items
+                    if i.startswith("Only 2 sources for "
+                                    "comprehensive-report (floor: ≥10)")]
+    assert len(floor_errors) == 1, items
+    assert "--allow-below-floor" in floor_errors[0], floor_errors
+    assert "Traceback" not in r.stderr
+
+
+def test_escape_passes_with_unrecorded_warn():
+    """--allow-below-floor without --manifest: exit 0, the WARN names
+    the count, format, floor and reason, and says it is unrecorded."""
+    r = _floor_run(allow="reason")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Only 2 sources for comprehensive-report (floor: ≥10)" in r.stdout
+    assert "below floor justified: reason" in r.stdout
+    assert "unrecorded" in r.stdout
+    assert "ERRORS" not in r.stdout
+
+
+def test_escape_sets_qa_notes_when_null():
+    """With a manifest whose qa_notes is null, the escape records
+    'below floor justified: <reason>' — key order preserved, atomic (no
+    temp file left behind), and the WARN names the reason."""
+    mpath = _manifest_dir(qa_notes=None)
+    try:
+        r = _floor_run(manifest=mpath, allow="reason")
+        assert r.returncode == 0, r.stdout + r.stderr
+        manifest = _read_manifest(mpath)
+        assert manifest["qa_notes"] == "below floor justified: reason"
+        assert list(manifest) == ["version", "query", "mode", "format",
+                                  "contested_facets", "qa_notes"]
+        assert os.listdir(os.path.dirname(mpath)) == ["run_manifest.json"]
+        assert "below floor justified: reason" in r.stdout
+        assert "unrecorded" not in r.stdout
+    finally:
+        os.unlink(mpath)
+        os.rmdir(os.path.dirname(mpath))
+
+
+def test_escape_appends_qa_notes_after_semicolon():
+    """A manifest whose qa_notes is already a string keeps it: the note
+    is appended after '; ' (the exit-4 note's rule)."""
+    mpath = _manifest_dir(qa_notes="citations not checked: no network")
+    try:
+        r = _floor_run(manifest=mpath, allow="reason")
+        assert r.returncode == 0, r.stdout + r.stderr
+        manifest = _read_manifest(mpath)
+        assert manifest["qa_notes"] == (
+            "citations not checked: no network; "
+            "below floor justified: reason"
+        )
+    finally:
+        os.unlink(mpath)
+        os.rmdir(os.path.dirname(mpath))
+
+
+def test_escape_records_the_note_once_across_re_runs():
+    """Idempotency (the exit-4 note's rule ends 'do not add them a
+    second time'): a second escape run on the same manifest leaves
+    qa_notes holding the note exactly once — the append is skipped —
+    and the WARN still prints on the re-run."""
+    mpath = _manifest_dir(qa_notes="citations not checked: no network")
+    try:
+        first = _floor_run(manifest=mpath, allow="reason")
+        assert first.returncode == 0, first.stdout + first.stderr
+        second = _floor_run(manifest=mpath, allow="reason")
+        assert second.returncode == 0, second.stdout + second.stderr
+        manifest = _read_manifest(mpath)
+        assert manifest["qa_notes"] == (
+            "citations not checked: no network; "
+            "below floor justified: reason"
+        )
+        assert manifest["qa_notes"].count("below floor justified") == 1
+        assert "below floor justified: reason" in second.stdout
+        assert "unrecorded" not in second.stdout
+    finally:
+        os.unlink(mpath)
+        os.rmdir(os.path.dirname(mpath))
+
+
+# --- story 7.3 (E7-R3): the recorded note is matched by its prefix -------
+
+EXIT4_NOTE = "citations not checked: no network"
+RECORDED_WARN = ("Only 2 sources for comprehensive-report (floor: ≥10) — "
+                 "{note} (recorded in run_manifest.json qa_notes)")
+NOT_WRITTEN = ("(not written: an earlier below-floor justification is "
+               "already recorded in run_manifest.json qa_notes and stands)")
+
+
+def _bytes(mpath):
+    with open(mpath, "rb") as f:
+        return f.read()
+
+
+def test_escape_reason_with_semicolon_is_recorded_once():
+    """E7-R3 (F-SEMI), the retrospective's reproduction: the reason holds
+    '; ', so on dfd51c6 the note never equalled a ';'-split segment of
+    qa_notes and the second run appended it again. A segment beginning
+    'below floor justified:' is now the note whichever reason follows:
+    two runs leave the exact string, the justification once, and the WARN
+    — naming the reason, saying it is recorded — on both."""
+    mpath = _manifest_dir(qa_notes=EXIT4_NOTE)
+    try:
+        note = "below floor justified: pilot run; two seed sources"
+        first = _floor_run(manifest=mpath, allow="pilot run; two seed sources")
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert RECORDED_WARN.format(note=note) in first.stdout, first.stdout
+        written = _bytes(mpath)
+        second = _floor_run(manifest=mpath, allow="pilot run; two seed sources")
+        assert second.returncode == 0, second.stdout + second.stderr
+        assert RECORDED_WARN.format(note=note) in second.stdout, second.stdout
+        for r in (first, second):
+            assert "unrecorded" not in r.stdout
+            assert "Traceback" not in r.stderr
+        assert _bytes(mpath) == written, "the re-run wrote the manifest"
+        qa_notes = _read_manifest(mpath)["qa_notes"]
+        assert qa_notes == f"{EXIT4_NOTE}; {note}", qa_notes
+        assert qa_notes.count("below floor justified") == 1, qa_notes
+        assert os.listdir(os.path.dirname(mpath)) == ["run_manifest.json"]
+    finally:
+        os.unlink(mpath)
+        os.rmdir(os.path.dirname(mpath))
+
+
+def test_escape_reason_ending_in_semicolon_is_recorded_once():
+    """E7-R3: a reason that ends in ';' (and the bare ';' itself) never
+    survived the old strip-and-compare — the note's last segment strips
+    to less than the note — so a re-run appended it again. From a null
+    qa_notes the first run sets the note (set-when-null); the second
+    leaves the file as it is, and the WARN prints on both."""
+    for reason in ("only two seed sources;", "pilot; run;", ";"):
+        mpath = _manifest_dir(qa_notes=None)
+        try:
+            note = f"below floor justified: {reason}"
+            first = _floor_run(manifest=mpath, allow=reason)
+            assert first.returncode == 0, first.stdout + first.stderr
+            written = _bytes(mpath)
+            second = _floor_run(manifest=mpath, allow=reason)
+            assert second.returncode == 0, second.stdout + second.stderr
+            for r in (first, second):
+                assert RECORDED_WARN.format(note=note) in r.stdout, (
+                    reason, r.stdout)
+                assert "unrecorded" not in r.stdout
+            assert _bytes(mpath) == written, (reason, "the re-run wrote")
+            qa_notes = _read_manifest(mpath)["qa_notes"]
+            assert qa_notes == note, (reason, qa_notes)
+            assert qa_notes.count("below floor justified") == 1, qa_notes
+            assert os.listdir(os.path.dirname(mpath)) == ["run_manifest.json"]
+        finally:
+            os.unlink(mpath)
+            os.rmdir(os.path.dirname(mpath))
+
+
+def test_escape_rerun_with_another_reason_writes_nothing_and_warns():
+    """E7-R3 rule 2: a prior justification is recognised by its prefix,
+    so a re-run with a different reason writes nothing — the first
+    recorded reason stands (one justification per run) — and still
+    passes with its own WARN, which names the reason given now and says
+    it was not written. On dfd51c6 the second reason was appended as a
+    second justification."""
+    mpath = _manifest_dir(qa_notes=EXIT4_NOTE)
+    try:
+        first = _floor_run(manifest=mpath, allow="pilot run")
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert RECORDED_WARN.format(
+            note="below floor justified: pilot run") in first.stdout
+        written = _bytes(mpath)
+        second = _floor_run(manifest=mpath, allow="two seed sources")
+        assert second.returncode == 0, second.stdout + second.stderr
+        assert _bytes(mpath) == written, "the re-run wrote the manifest"
+        assert _read_manifest(mpath)["qa_notes"] == (
+            f"{EXIT4_NOTE}; below floor justified: pilot run"
+        )
+        assert ("Only 2 sources for comprehensive-report (floor: ≥10) — "
+                "below floor justified: two seed sources "
+                + NOT_WRITTEN) in second.stdout, second.stdout
+        assert "unrecorded" not in second.stdout
+        assert "Traceback" not in second.stderr
+        assert os.listdir(os.path.dirname(mpath)) == ["run_manifest.json"]
+    finally:
+        os.unlink(mpath)
+        os.rmdir(os.path.dirname(mpath))
+
+
+def test_broken_manifest_fails_the_escape():
+    """A manifest that cannot be parsed fails the escape (exit 1, the
+    justification could not be recorded) with a 'Cannot read manifest'
+    error."""
+    tmp = tempfile.mkdtemp(prefix="floor_broken_")
+    mpath = os.path.join(tmp, "run_manifest.json")
+    with open(mpath, "w") as f:
+        f.write("not json")
+    try:
+        r = _floor_run(manifest=mpath, allow="reason")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert any(i.startswith("Cannot read manifest")
+                   for i in error_items(r)), r.stdout
+        assert "Traceback" not in r.stderr
+    finally:
+        os.unlink(mpath)
+        os.rmdir(tmp)
+
+
+def test_empty_reason_is_a_usage_error():
+    """--allow-below-floor "" exits 2 (argparse convention)."""
+    r = _floor_run(allow="")
+    assert r.returncode == 2, (r.returncode, r.stdout + r.stderr)
+    assert "non-empty reason" in r.stderr
+
+
+def test_at_floor_no_warning_and_no_write():
+    """quick_brief.md (3/3, at floor): exit 0 with the flag given, no
+    floor warning, and qa_notes stays null — nothing is written."""
+    mpath = _manifest_dir(qa_notes=None, fmt="quick-brief")
+    try:
+        quick = os.path.join(HERE, "fixtures", "formats", "quick_brief.md")
+        cmd = [sys.executable, SCRIPT, "--report", quick,
+               "--format", "quick-brief", "--manifest", mpath,
+               "--allow-below-floor", "not needed"]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "(floor:" not in r.stdout
+        assert "below floor" not in r.stdout
+        assert _read_manifest(mpath)["qa_notes"] is None
+        assert os.listdir(os.path.dirname(mpath)) == ["run_manifest.json"]
+    finally:
+        os.unlink(mpath)
+        os.rmdir(os.path.dirname(mpath))
+
+
 if __name__ == "__main__":
     test_uncited_entry_fails_naming_entry()
     test_year_brackets_are_not_citations()
@@ -721,4 +1002,15 @@ if __name__ == "__main__":
     test_recorded_facets_no_note_exit_unchanged()
     test_other_format_no_note()
     test_manifest_format_beats_cli_format()
-    print("all 35 validate_report tests ran and passed")
+    test_below_floor_fails_naming_count_format_floor()
+    test_escape_passes_with_unrecorded_warn()
+    test_escape_sets_qa_notes_when_null()
+    test_escape_appends_qa_notes_after_semicolon()
+    test_escape_records_the_note_once_across_re_runs()
+    test_escape_reason_with_semicolon_is_recorded_once()
+    test_escape_reason_ending_in_semicolon_is_recorded_once()
+    test_escape_rerun_with_another_reason_writes_nothing_and_warns()
+    test_broken_manifest_fails_the_escape()
+    test_empty_reason_is_a_usage_error()
+    test_at_floor_no_warning_and_no_write()
+    print("all 46 validate_report tests ran and passed")

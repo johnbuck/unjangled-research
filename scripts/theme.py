@@ -173,7 +173,14 @@ def load_theme(name_or_path):
         _check_hex(hex_key, f"qa.forbidden_colors[{hex_key}]")
         if not isinstance(reason, str) or not reason.strip():
             _fail(f"qa.forbidden_colors[{hex_key}]", "expected a reason string")
-    _check_bool(_need(qa, "forbid_dark_surfaces", "qa"), "qa.forbid_dark_surfaces")
+    if "mode" not in qa:
+        hint = (' -- replace "forbid_dark_surfaces": true with "mode": "light", '
+                'or "mode": "dark" for a dark theme'
+                if "forbid_dark_surfaces" in qa else "")
+        _fail("qa.mode", "missing key" + hint)
+    mode = _check_str(qa["mode"], "qa.mode")
+    if mode not in ("light", "dark"):
+        _fail("qa.mode", f'expected "light" or "dark", got {mode!r}')
 
     data["_dir"] = folder
     return data

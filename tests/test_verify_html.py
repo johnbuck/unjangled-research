@@ -8,9 +8,14 @@ renderer's output (renderer files are identical to 4ce5be8, the epic
 base), saved here as HTML fixtures. Inside each entry's own ref-N row
 the author, the year (or 'n.d.') and every URL the markdown entry
 states must appear as visible text (E3-R9): stripping any of them from
-one row is one error naming that entry and the missing part. House
-style: plain asserts, no pytest; nothing writes inside the skill
-directory (renders and mutated HTML go to a system temp dir).
+one row is one error naming that entry and the missing part. A legacy
+report (6.2, E6-R2) passes clean: the '[E:…]' markers the builder drops
+are not lost text and a file:// Sources link line is expected as the
+reader-facing note, while a note that is really lost, or shown as raw
+markdown, still fails. A marker an author quotes in code is authored
+text: it is expected on the page and its loss is named. House style:
+plain asserts, no pytest; nothing writes inside the skill directory
+(renders and mutated HTML go to a system temp dir).
 """
 import os
 import re
@@ -44,11 +49,32 @@ REPORTS = [
                  "quick_brief_sources.md"),
     os.path.join(HERE, "fixtures", "valid_report.md"),
     os.path.join(HERE, "fixtures", "print", "green_tea_bibliography.md"),
+    # 6.2: the two legacy reports — markers in the prose (both) and a
+    # file:// link line in Sources (the first)
+    os.path.join(FIXTURES, "legacy_report.md"),
+    os.path.join(FIXTURES, "kpi_caption_report.md"),
 ]
 
 # The rich-forms fixture: authors ('Lee, K. & Park, M.'), years, 'n.d.'
 # rows with and without an author, and URLs in every row.
 BIB_RULE = os.path.join(FIXTURES, "bibliography_rule_report.md")
+# 6.2: the legacy fixture's local-file link target, as the page shows it
+# (esc() writes the apostrophe as &#x27;).
+LEGACY = os.path.join(FIXTURES, "legacy_report.md")
+FILE_LOG_URL = "file:///srv/research/runs/demo/bench-log.txt"
+LEGACY_NOTE = f'<p class="rf-ref-note rf-fine">this run&#x27;s test log ({FILE_LOG_URL})</p>'
+# A report about this skill: the '[E:...]' tag quoted in code (authored
+# text the builder keeps) and one marker in prose (dropped).
+CODE_MARKER_REPORT = (
+    "# Tagging\n\n"
+    "## Overview\n\n"
+    "Reports once carried `[E:0f3a9c2d41b7e586]` tags in prose [1].\n\n"
+    "## Detail\n\n"
+    "| Shape | Text |\n|---|---|\n"
+    "| quoted | `[E:abc]` |\n"
+    "| in prose | gone [E:def] |\n\n"
+    "## Sources\n\n[1] A (2026). \"T\". https://example.com/a\n"
+)
 
 
 def _render(md, out_dir):
@@ -612,6 +638,85 @@ def test_two_segment_entry_keeps_publisher_text():
         assert "bibliography entry [1] lost its text" in text
 
 
+def test_legacy_fixture_renders_and_verifies_clean():
+    """E6-R2 rule 4: the gate agrees with the render on a legacy report.
+    The render holds no '[E:' text and the file:// Sources line as
+    reader-facing text, and verify_html passes: the markers the builder
+    dropped are not lost text (list items and table cells too), and the
+    reduced link line is the note the gate expects. Before the gate
+    learned the builder's two rules, this render failed with 'lost body
+    text: [E:…' lines and 'bibliography note lost'."""
+    with tempfile.TemporaryDirectory() as d:
+        html, out = _render(LEGACY, d)
+        assert "[E:" not in html
+        assert html.count(LEGACY_NOTE) == 1
+        assert 'href="file:' not in html
+        rc, text = _verify(out, LEGACY)
+        assert rc == 0, text
+        assert "PASS" in text
+        assert "lost" not in text and "ERROR" not in text
+
+
+def test_lost_sources_link_note_still_fails():
+    """A Sources note that is really lost still fails: with the note
+    paragraph removed from an otherwise clean render, verify_html exits 1
+    and names the reader-facing text the model builder produces."""
+    with tempfile.TemporaryDirectory() as d:
+        html, out = _render(LEGACY, d)
+        assert html.count(LEGACY_NOTE) == 1
+        gone = _write_mutated(d, html.replace(LEGACY_NOTE, ""))
+        rc, text = _verify(gone, LEGACY)
+        assert rc == 1
+        assert f"bibliography note lost: this run's test log ({FILE_LOG_URL})" \
+            in text, text
+
+
+def test_raw_markdown_sources_line_fails():
+    """The gate expects the reader-facing text, never the raw markdown: a
+    page that still shows '- [this run's test log](file:///…)' literally
+    — the pre-6.2 render, which passed because the raw line was on the
+    page — fails, naming the note."""
+    with tempfile.TemporaryDirectory() as d:
+        html, out = _render(LEGACY, d)
+        raw = (f'<p class="rf-ref-note rf-fine">- [this run&#x27;s test log]'
+               f'({FILE_LOG_URL})</p>')
+        assert raw not in html
+        rc, text = _verify(_write_mutated(d, html.replace(LEGACY_NOTE, raw)),
+                           LEGACY)
+        assert rc == 1
+        assert ("bibliography note lost: this run's test log "
+                f"({FILE_LOG_URL})") in text, text
+
+
+def test_code_quoted_marker_is_authored_text():
+    """The gate agrees with the render on a marker quoted in code (the
+    builder's strip is prose-only): the page shows it as code and
+    verify_html passes; with the quoted marker deleted from the page the
+    gate fails and names it as lost text. Under a textual strip on both
+    sides that deletion was invisible."""
+    with tempfile.TemporaryDirectory() as d:
+        md = os.path.join(d, "code_marker_report.md")
+        with open(md, "w", encoding="utf-8") as f:
+            f.write(CODE_MARKER_REPORT)
+        html, out = _render(md, d)
+        # the Overview line shows through the summary (plain text) and the
+        # table cell as code
+        assert "Reports once carried [E:0f3a9c2d41b7e586] tags in prose" in html
+        assert "<td><code>[E:abc]</code></td>" in html
+        assert "[E:def]" not in html
+        rc, text = _verify(out, md)
+        assert rc == 0, text
+        gone = html.replace("<td><code>[E:abc]</code></td>", "<td></td>")
+        gone = gone.replace("Reports once carried [E:0f3a9c2d41b7e586] tags",
+                            "Reports once carried tags")
+        assert gone != html
+        rc, text = _verify(_write_mutated(d, gone), md)
+        assert rc == 1
+        assert ("lost body text: Reports once carried [E:0f3a9c2d41b7e586] "
+                "tags in prose [1].") in text, text
+        assert "lost table row: | quoted | `[E:abc]` |" in text, text
+
+
 if __name__ == "__main__":
     test_valid_renders_pass()
     test_old_renderer_fidelity_names_each_loss()
@@ -636,4 +741,8 @@ if __name__ == "__main__":
     test_pool_loss_names_the_missing_needle()
     test_title_less_entry_shows_author_year_and_url()
     test_two_segment_entry_keeps_publisher_text()
-    print("all 23 verify_html tests ran and passed")
+    test_legacy_fixture_renders_and_verifies_clean()
+    test_lost_sources_link_note_still_fails()
+    test_raw_markdown_sources_line_fails()
+    test_code_quoted_marker_is_authored_text()
+    print("all 27 verify_html tests ran and passed")

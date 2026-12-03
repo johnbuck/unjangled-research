@@ -21,6 +21,7 @@ SCRIPT = os.path.join(HERE, '..', 'scripts', 'citation_manager.py')
 MANIFEST_SCHEMA = load_schema(os.path.join(HERE, '..', 'schemas', 'run_manifest.schema.json'))
 SOURCE_SCHEMA = load_schema(os.path.join(HERE, '..', 'schemas', 'source.schema.json'))
 CLAIM_SCHEMA = load_schema(os.path.join(HERE, '..', 'schemas', 'claim.schema.json'))
+SNAPSHOT_SCHEMA = load_schema(os.path.join(HERE, '..', 'schemas', 'source_snapshot.schema.json'))
 SCRIPTS = os.path.join(HERE, '..', 'scripts')
 
 
@@ -366,6 +367,66 @@ class TestGeneratedClaims(unittest.TestCase):
             'text': 'x', 'claim_type': 'scopee', 'support_status': 'unverified',
         }
         self.assertTrue(schema_errors(CLAIM_SCHEMA, row))
+
+
+class TestSnapshotLedgerSchema(unittest.TestCase):
+    """The snapshots.jsonl ledger row verify_citations_v2.py writes
+    (saved-sources E2-R1): a valid row validates, wrong shapes reject,
+    and the row the write path itself produces validates -- with the
+    sha256 matching the file it names."""
+
+    def setUp(self):
+        self.row = {
+            'source_id': 'a1b2c3d4e5f60718',
+            'url': 'https://example.com/results',
+            'fetched_at': '2026-11-30T12:00:00+00:00',
+            'status': 'ok',
+            'content_sha256': 'ab' * 32,
+            'file': 'snapshots/a1b2c3d4e5f60718.txt',
+        }
+
+    def test_valid_row_validates(self):
+        self.assertEqual(schema_errors(SNAPSHOT_SCHEMA, self.row), [])
+
+    def test_every_required_field_rejects_when_missing(self):
+        for field in ('source_id', 'url', 'fetched_at', 'status',
+                      'content_sha256', 'file'):
+            with self.subTest(field=field):
+                row = dict(self.row)
+                del row[field]
+                self.assertTrue(schema_errors(SNAPSHOT_SCHEMA, row))
+
+    def test_wrong_shapes_reject(self):
+        for field, bad in (
+                ('source_id', 'src_ex_001'),
+                ('source_id', 123),
+                ('url', 123),
+                ('fetched_at', 'not a date'),
+                ('fetched_at', '2026-11-30'),
+                ('status', 'unreachable'),
+                ('status', 200),
+                ('content_sha256', 'ab' * 31),
+                ('content_sha256', 'zz' * 32),
+                ('file', 'snapshots/elsewhere.txt'),
+                ('file', 'snapshots/a1b2c3d4e5f60718.html'),
+                ('undeclared', 1)):
+            with self.subTest(field=field):
+                self.assertTrue(
+                    schema_errors(SNAPSHOT_SCHEMA, {**self.row, field: bad}))
+
+    def test_write_path_row_validates_and_names_its_file(self):
+        import hashlib
+        import verify_citations_v2
+        with tempfile.TemporaryDirectory() as d:
+            row, err = verify_citations_v2.write_snapshot(
+                d, 'a1b2c3d4e5f60718', 'https://example.com/results',
+                'Revenue and profit rose in Q4.')
+            self.assertIsNone(err)
+            self.assertEqual(schema_errors(SNAPSHOT_SCHEMA, row), [])
+            with open(os.path.join(d, row['file']), 'rb') as f:
+                self.assertEqual(
+                    hashlib.sha256(f.read()).hexdigest(),
+                    row['content_sha256'])
 
 
 class TestPublishedAtForm(unittest.TestCase):

@@ -207,6 +207,13 @@ class TestNetworkErrorsModule(unittest.TestCase):
         self.assertEqual(r.stderr, '')
 
 
+# Source ids in the schema's shape (^[0-9a-f]{16}$) for the v2 fixture
+# run: the gate refuses a row whose id is anything else at its read
+# (epic 7 story 2).
+V2_SID_ONE = '1111111111111111'
+V2_SID_TWO = '2222222222222222'
+
+
 class TestVerifyCitationsV2NoNetwork(unittest.TestCase):
     """Entry 3 (E2-R1): verify_citations_v2.py ends a no-network run with
     the same NOTE line and exit 4 (feefd28 exited 2), through the one
@@ -217,18 +224,19 @@ class TestVerifyCitationsV2NoNetwork(unittest.TestCase):
         """A run dir with two http sources, one genuine quote each, and a
         cited display-number map covering both."""
         import verify_citations_v2  # noqa: F401  (module under test)
+        one, two = V2_SID_ONE, V2_SID_TWO
         tmpdir = tempfile.mkdtemp(prefix='ur-nonet-v2-')
         sources = [
-            {'source_id': 'src_v2_one', 'title': 'One Results',
+            {'source_id': one, 'title': 'One Results',
              'raw_url': 'https://example.com/one'},
-            {'source_id': 'src_v2_two', 'title': 'Two Results',
+            {'source_id': two, 'title': 'Two Results',
              'raw_url': 'https://example.com/two'},
         ]
         evidence = [
-            {'evidence_id': 'ev_v2_1', 'source_id': 'src_v2_one',
+            {'evidence_id': 'ev_v2_1', 'source_id': one,
              'quote': 'Genuine quoted text from the first page.',
              'evidence_type': 'direct_quote'},
-            {'evidence_id': 'ev_v2_2', 'source_id': 'src_v2_two',
+            {'evidence_id': 'ev_v2_2', 'source_id': two,
              'quote': 'Genuine quoted text from the second page.',
              'evidence_type': 'direct_quote'},
         ]
@@ -240,7 +248,7 @@ class TestVerifyCitationsV2NoNetwork(unittest.TestCase):
                 f.write(json.dumps(row) + '\n')
         if cited:
             with open(os.path.join(tmpdir, 'display_numbers.json'), 'w') as f:
-                json.dump({'src_v2_one': 1, 'src_v2_two': 2}, f)
+                json.dump({one: 1, two: 2}, f)
         return tmpdir
 
     def run_v2(self, fake, tmpdir, extra_args=None):

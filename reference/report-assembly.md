@@ -135,7 +135,9 @@ The report files sit in the run folder beside `run_manifest.json`, under the nam
 - `report.html`
 - `report.pdf`
 
-Without `--out` the renderers write these beside their input and print the path: `render_report.py --report report.md` writes `report.html`, `render_deck.py --report report.md` writes `report_deck.html`, and `render_pptx.py --report report.md` writes `report_deck.pptx`. A deck authored as a slide list is saved as `deck.json` in the same folder, which renders to `deck.html` and `deck.pptx`.
+Without `--out` the renderers write these beside their input and print the path: `python3 scripts/render_report.py --report report.md --theme <theme>` writes `report.html`, `python3 scripts/render_deck.py --report report.md --theme <theme>` writes `report_deck.html`, and `python3 scripts/render_pptx.py --report report.md --theme <theme>` writes `report_deck.pptx`. A deck authored as a slide list is saved as `deck.json` in the same folder, which renders to `deck.html` and `deck.pptx`.
+
+The theme is the one chosen at intake, read from `intake.theme` in the run manifest (`neutral` when the run records none), and the same value goes to every renderer and to `check_theme.py`.
 
 ---
 

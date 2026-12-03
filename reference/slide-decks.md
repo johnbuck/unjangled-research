@@ -37,15 +37,15 @@ Both come from the same slide-list JSON, so author the content once.
 4. **Render what was chosen at intake** (both commands when both were chosen):
 
    ```bash
-   python3 scripts/render_deck.py --slides [deck.json]
-   python3 scripts/render_pptx.py --slides [deck.json]
+   python3 scripts/render_deck.py --slides [deck.json] --theme <theme>
+   python3 scripts/render_pptx.py --slides [deck.json] --theme <theme>
    ```
 
-   Without `--out` each writes beside the slide list under its stem — a `deck.json` slide list gives `deck.html` and `deck.pptx` — and prints the path it wrote. `--theme <name|path>` overrides the default `neutral` theme on both.
+   Without `--out` each writes beside the slide list under its stem — a `deck.json` slide list gives `deck.html` and `deck.pptx` — and prints the path it wrote. `<theme>` is the theme chosen at intake: the deck-only menu's answer for a deck on its own (paths B and C), `intake.theme` in the run manifest for a research run (path A). Without `--theme` both render the default `neutral` theme.
 5. **Theme QA gate — 0 errors required before delivery:**
 
    ```bash
-   python3 scripts/check_theme.py [deck.html] [deck.pptx] [--theme <name|path>]
+   python3 scripts/check_theme.py [deck.html] [deck.pptx] --theme <theme>
    ```
 
 6. **Look at it.** Open the HTML deck in a browser and step through every slide (keyboard: ←/→). For the .pptx, render slides to PNG when LibreOffice is available:
@@ -70,11 +70,11 @@ Paths B and C start with the deck-only intake menu in [intake.md](./intake.md) �
 Run the research pipeline first (Phases 1–8, per [methodology.md](./methodology.md) and [report-assembly.md](./report-assembly.md)) and deliver the report; the deck is composed from that finished research. Then either render the deck straight from the report (no editing), or export the plan and edit it as in path B first:
 
 ```bash
-python3 scripts/render_deck.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format]
-python3 scripts/render_pptx.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format]
+python3 scripts/render_deck.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format] --theme <theme>
+python3 scripts/render_pptx.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format] --theme <theme>
 ```
 
-Without `--out` the deck lands beside the report, as `report_deck.html` and `report_deck.pptx`.
+Without `--out` the deck lands beside the report, as `report_deck.html` and `report_deck.pptx`. `<theme>` is the run's `intake.theme`.
 
 ### Path B — an existing report from this skill ("turn this report into slides")
 
@@ -107,7 +107,7 @@ Every deck lives in a run folder, beside the files it came from.
 
   It prints the folder as `{"dir": "<folder>/"}`. With a saved Obsidian vault the folder is `<vault>/Research/[Topic]_[YYYYMMDD]/`. Without one it is `~/Documents/[Topic]_Research_[YYYYMMDD]/`. Exit 3 means no location is saved yet: ask the user once where their Obsidian vault is, or whether they have none, run `python3 scripts/output_location.py set --vault PATH` or `python3 scripts/output_location.py set --no-vault`, then run `run-dir` again for the folder — and never ask again.
 
-Save the slide list in the run folder as `deck.json`. Render without `--out` and the files land beside it: `python3 scripts/render_deck.py --slides deck.json` writes `deck.html`; `python3 scripts/render_pptx.py --slides deck.json` writes `deck.pptx`. Rendered straight from a report, the deck files are `report_deck.html` and `report_deck.pptx`, beside the report.
+Save the slide list in the run folder as `deck.json`. Render without `--out` and the files land beside it: `python3 scripts/render_deck.py --slides deck.json --theme <theme>` writes `deck.html`; `python3 scripts/render_pptx.py --slides deck.json --theme <theme>` writes `deck.pptx`. Rendered straight from a report, the deck files are `report_deck.html` and `report_deck.pptx`, beside the report.
 
 ---
 
@@ -521,7 +521,7 @@ The final slide: one headline plus numbered next steps. End every deck here, not
 
 ## Themes
 
-- Default theme: `neutral` (`themes/neutral/theme.json`). Override on any render with `--theme <name|path>` — a name under `themes/` or a path to a theme folder; pass the same value to `check_theme.py`.
+- Default theme: `neutral` (`themes/neutral/theme.json`). Override on any render with `--theme <name|path>` — a name under `themes/` or a path to a theme folder; pass the same value to `check_theme.py`. The theme is the one chosen at intake, read from `intake.theme` in the run manifest (`neutral` when the run records none), and the same value goes to every renderer and to `check_theme.py`. A deck on its own has no run manifest, so its `<theme>` is the deck-only menu's answer.
 - Adding a theme: copy `themes/neutral/` to `themes/<name>/` and edit `theme.json` (palette, fonts, footer label, motif) — see the "Adding a theme" section of [html-generation.md](./html-generation.md). A theme whose `fonts.css` or `logo` resolves outside its folder (including through a symlink) fails to load, and both renderers exit 1 with one clean `ERROR:` line naming the field.
 - Never edit CSS. All styling is generated from the theme; a fix belongs in `theme.json` or the slide list, followed by a re-render.
 
@@ -666,13 +666,13 @@ The folder follows the saved location choice, as above. Write the slide list fro
 }
 ```
 
-Validate, render, and gate — no `--out`, so each file lands beside `deck.json`:
+Validate, render, and gate — no `--out`, so each file lands beside `deck.json`; `--theme` is the deck-only menu's answer, the recommended default `neutral` in this example:
 
 ```bash
 python3 scripts/deck_spec.py --check "${RUN_DIR}deck.json"
-python3 scripts/render_deck.py --slides "${RUN_DIR}deck.json"
-python3 scripts/render_pptx.py --slides "${RUN_DIR}deck.json"
-python3 scripts/check_theme.py "${RUN_DIR}deck.html" "${RUN_DIR}deck.pptx"
+python3 scripts/render_deck.py --slides "${RUN_DIR}deck.json" --theme neutral
+python3 scripts/render_pptx.py --slides "${RUN_DIR}deck.json" --theme neutral
+python3 scripts/check_theme.py "${RUN_DIR}deck.html" "${RUN_DIR}deck.pptx" --theme neutral
 ```
 
 `deck_spec.py` prints `valid: 7 slides`; each renderer prints `wrote <path>`; `check_theme.py` prints its per-file checks and exits 0.

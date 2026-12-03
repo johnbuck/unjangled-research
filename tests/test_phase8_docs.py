@@ -34,6 +34,10 @@ documented intake JSON matches what the command really writes; SKILL.md's
 Step 0 makes the confirmation line the first text the agent writes in
 the run — after loading the skill and its references, before any work,
 with no narration before it — and links the section.
+Story 7.3 (E7-R5): the stand-in sentences in SKILL.md Step 0 and in
+reference/intake.md's "Who is asked does not change" bullet are each
+pinned as one exact sentence — the rule a real agent violated — and the
+bullet must still end with the menu being sent and waited for.
 Read-only: these tests write nothing inside the repo (the worked-example
 run targets a TemporaryDirectory)."""
 import json
@@ -425,6 +429,65 @@ def test_all_stated_worked_example_runs_and_writes_documented_intake():
         f"{manifest['intake']} != {documented}")
 
 
+# --- story 7.3: the stand-in rule is pinned (E7-R5) -------------------------
+# The rule exists because a real agent violated it: a Hermes single-query
+# run took the tool's stand-in sentence ("[single-query mode: no user
+# available to answer … using your own judgment and continue.]") for an
+# answer, chose on it, and ran a whole run (F-STANDIN-PIN). Story 6.4 put
+# the sentence in SKILL.md Step 0; intake.md's bullet carries its own.
+# No test named either, so both could be deleted with the suite green.
+# Each is pinned as one exact sentence, so a rewording updates the pin
+# deliberately. The rule stays distinct from the needs-input rule (a
+# stand-in is not the no-person case): the bullet must still end with the
+# menu being sent and waited for.
+
+SKILL_STANDIN_SENTENCE = (
+    "A reply from the tool that is not a person's answer (a stand-in "
+    "sentence, a timeout, a blank) is not an answer: send the numbered "
+    "menu and wait."
+)
+INTAKE_STANDIN_SENTENCE = (
+    "That sentence is the host speaking, not the operator, so the agent "
+    "does not choose on it, proceed on it, or record it as an answer, "
+    "but sends the menu verbatim and waits."
+)
+INTAKE_WHO_IS_ASKED = "- **Who is asked does not change.**"
+
+
+def sentences(text):
+    """text split at sentence ends — '.', '!' or '?' and any closing
+    quote or bracket before the next whitespace — so each item is one
+    whole sentence, stripped."""
+    return [s.strip() for s in
+            re.split(r"(?<=[.!?])[\"”’')\]]*(?:\s+|$)", text)
+            if s.strip()]
+
+
+def test_stand_in_reply_is_not_an_answer_is_pinned():
+    """E7-R5: SKILL.md Step 0 and intake.md's "Who is asked does not
+    change" bullet each carry their stand-in sentence as one whole
+    sentence; removing or rewording either fails here. Fails on 88502a2,
+    where SKILL.md's sentence did not exist."""
+    s = read(SKILL)
+    step0 = s[s.index("## Step 0 — Intake"):]
+    step0 = step0[:step0.index("\n## ")]
+    assert SKILL_STANDIN_SENTENCE in sentences(step0), (
+        "SKILL.md Step 0 must carry, as one sentence: "
+        f"{SKILL_STANDIN_SENTENCE}")
+    bullets = [line for line in read(INTAKE).splitlines()
+               if line.startswith(INTAKE_WHO_IS_ASKED)]
+    assert len(bullets) == 1, (
+        f"{len(bullets)} 'Who is asked does not change' bullets in "
+        "intake.md")
+    bullet_sentences = sentences(bullets[0])
+    assert INTAKE_STANDIN_SENTENCE in bullet_sentences, (
+        "intake.md's 'Who is asked does not change' bullet must carry, as "
+        f"one sentence: {INTAKE_STANDIN_SENTENCE}")
+    assert bullet_sentences[-1] == INTAKE_STANDIN_SENTENCE, (
+        "the bullet must end with the menu being sent and waited for, so "
+        "a stand-in stays distinct from the needs-input rule")
+
+
 if __name__ == "__main__":
     test_no_retired_template_mentions()
     test_skill_lists_phase8_scripts()
@@ -445,4 +508,5 @@ if __name__ == "__main__":
     test_intake_init_run_flags_exist_in_help()
     test_all_stated_section_gives_ordered_steps_and_template()
     test_all_stated_worked_example_runs_and_writes_documented_intake()
-    print("all 19 phase8-docs tests ran and passed")
+    test_stand_in_reply_is_not_an_answer_is_pinned()
+    print("all 20 phase8-docs tests ran and passed")

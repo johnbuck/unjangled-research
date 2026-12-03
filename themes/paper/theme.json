@@ -1,0 +1,38 @@
+{
+  "name": "paper",
+  "colors": {
+    "surface": "#F8F2E5",
+    "ink": "#2A2016",
+    "body": "#3C3126",
+    "muted": "#665949",
+    "line": "#E3D8C0",
+    "line_strong": "#C6B896",
+    "fill": "#EFE7D4",
+    "accent": "#8B2D36",
+    "accent_ink": "#681E26",
+    "accent_tints": ["#F3E2DA", "#E9CEC3", "#D5A99B", "#BB7F70"],
+    "secondary": "#1E3A60",
+    "secondary_ink": "#132847",
+    "secondary_tints": ["#E8EBF0", "#D6DCE6", "#BAC5D8", "#9AA9C4"]
+  },
+  "fonts": {
+    "family": "Georgia",
+    "fallback": "\"Iowan Old Style\", \"Palatino Linotype\", \"Book Antiqua\", Palatino, \"Times New Roman\", \"Liberation Serif\", \"DejaVu Serif\", serif",
+    "css": "fonts.css"
+  },
+  "footer": {
+    "label": "{title} · {section}"
+  },
+  "motif": {
+    "enabled": true,
+    "tints_a": ["#F3E2DA", "#F3E2DA", "#F3E2DA", "#E9CEC3", "#E9CEC3", "#E9CEC3", "#D5A99B", "#D5A99B"],
+    "tints_b": ["#E8EBF0", "#E8EBF0", "#BAC5D8", "#BAC5D8", "#D6DCE6", "#9AA9C4"],
+    "ratio": 0.6,
+    "line": "#E1D5B9"
+  },
+  "qa": {
+    "allowed_colors": [],
+    "forbidden_colors": {},
+    "mode": "light"
+  }
+}

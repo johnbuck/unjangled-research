@@ -32,7 +32,24 @@ it prints one NOTE: line telling the agent to record the facets with
 citation_manager.py set-contested-facets (a warning; the exit code
 is unchanged).
 
-Exit codes: 0 pass (warnings allowed), 1 fail.
+The per-format source floor fails the run: a below-floor bibliography
+is an error naming the count, the format and the floor, with the
+escape named as its repair. --allow-below-floor "<reason>" is that one
+escape — a non-empty reason is required (an empty one is a usage
+error, exit 2); with it the run passes with a WARN naming the same
+numbers and the reason, and with --manifest the reason is recorded in
+the manifest's qa_notes as 'below floor justified: <reason>' (set when
+qa_notes is null, appended after '; ' otherwise — the exit-4 note's
+rule; the write is atomic and preserves key order). Recorded once
+(E7-R3): a re-run recognises a prior justification by its 'below floor
+justified:' prefix — never by comparing whole notes, since the reason
+is free text that may hold ';' — and writes nothing, whatever reason
+it carries: the first recorded reason stands. A manifest that
+cannot be read or parsed fails the escape: the justification could not
+be recorded. An at-floor run needs no flag, adds no warning and
+writes nothing.
+
+Exit codes: 0 pass (warnings allowed), 1 fail, 2 usage error.
 """
 
 try:
@@ -100,8 +117,10 @@ def _facet_short_name(facet: str) -> str:
     return head or text.strip() or facet
 
 # Per-format structure (mirrors references/report-templates/ and
-# references/format-selection.md). Word ranges and source floors are
-# guidance (warnings), section lists are gates. A required entry may list
+# references/format-selection.md). Section lists and source floors are
+# gates — a below-floor run fails unless --allow-below-floor records a
+# justified escape (recorded in the manifest's qa_notes); word ranges
+# stay guidance (warnings). A required entry may list
 # alternatives separated by "|"; comprehensive-report accepts the headings
 # of both templates/report_template.md and
 # references/report-templates/comprehensive-report.md. The bibliography
@@ -174,12 +193,20 @@ FORMATS: Dict[str, dict] = {
 }
 DEFAULT_FORMAT = "comprehensive-report"
 
+# The below-floor justification's prefix in the manifest's qa_notes
+# (E7-R3): a recorded note is recognised by this prefix, whichever
+# reason follows it. The reason is the operator's free text and may
+# hold ';', so comparing the whole note with a ';'-split segment of
+# qa_notes never matched it and every re-run appended it again.
+_BELOW_FLOOR_PREFIX = "below floor justified:"
+
 
 class ReportValidator:
     """Validates research report quality"""
 
     def __init__(self, report_path: Path, fmt: str = DEFAULT_FORMAT,
-                 manifest_path: Path = None):
+                 manifest_path: Path = None,
+                 allow_below_floor: str = None):
         if fmt not in FORMATS:
             raise ValueError(
                 f"Unknown format '{fmt}'. Choose from: {', '.join(FORMATS)}"
@@ -189,6 +216,7 @@ class ReportValidator:
         self.report_path = report_path
         self.content = self._read_report()
         self.manifest_path = manifest_path
+        self.allow_below_floor = allow_below_floor
         self.errors: List[str] = []
         self.warnings: List[str] = []
 
@@ -611,7 +639,29 @@ class ReportValidator:
         return True
 
     def _check_source_count(self) -> bool:
-        """Check minimum source count"""
+        """Check minimum source count.
+
+        The floor fails the run (E1-R1's flip): a below-floor
+        bibliography is an error naming the count, the format and the
+        floor, with the escape named as its repair. With
+        --allow-below-floor "<reason>" the run passes with a WARN
+        naming the same numbers and the reason; with --manifest the
+        reason is recorded in the manifest's qa_notes as 'below floor
+        justified: <reason>' (set when null, appended after '; '
+        otherwise — the exit-4 note's rule; recorded once, E7-R3: a
+        re-run that finds a '; '-separated segment of qa_notes
+        beginning 'below floor justified:' — the prefix, whichever
+        reason follows it, since the reason is free text that may
+        hold ';' — writes nothing, keeps the first recorded reason
+        and still prints the WARN, which names the reason given now)
+        through the same atomic
+        write citation_manager.cmd_set_contested_facets uses (temp
+        file in the run dir, os.replace, key order preserved). A
+        manifest that cannot be read or parsed fails the escape — the
+        justification could not be recorded — mirroring
+        _check_contested_facets' 'Cannot read manifest' rule. An
+        at-floor run adds no warning, needs no flag and writes
+        nothing."""
         _before, section = split_bibliography(self.content)
 
         if section is None:
@@ -620,12 +670,100 @@ class ReportValidator:
         source_count = len({n for n, _rest in parse_entries(section)})
         floor = self.spec["min_sources"]
 
-        if source_count < floor:
+        if source_count >= floor:
+            return True
+
+        if not self.allow_below_floor:
+            self.errors.append(
+                f"Only {source_count} sources for {self.fmt} "
+                f"(floor: ≥{floor}); add sources, or pass "
+                '--allow-below-floor "<reason>" to deliver below the '
+                "floor with a recorded justification"
+            )
+            return False
+
+        note = f"{_BELOW_FLOOR_PREFIX} {self.allow_below_floor}"
+        if self.manifest_path is None:
             self.warnings.append(
                 f"Only {source_count} sources for {self.fmt} "
-                f"(recommended: ≥{floor})"
+                f"(floor: ≥{floor}) — {note} (unrecorded: no --manifest "
+                "given, so the justification is not in run_manifest.json)"
             )
+            return True
 
+        import json as _json
+        import tempfile as _tempfile
+        try:
+            with open(self.manifest_path, encoding="utf-8") as f:
+                manifest = _json.load(f)
+        except Exception as e:
+            self.errors.append(f"Cannot read manifest: {e}")
+            return False
+        if not isinstance(manifest, dict):
+            self.errors.append(
+                f"Cannot read manifest: {self.manifest_path} is not a run "
+                "manifest (its top level is not an object)"
+            )
+            return False
+        qa_notes = manifest.get("qa_notes")
+        # Recorded once (E7-R3): the exit-4 note's rule ends "do not
+        # add them a second time". A prior justification is a ';
+        # '-separated segment of qa_notes that begins with the prefix,
+        # whichever reason follows it — never the whole note, which
+        # embeds free text that may hold ';'. The first recorded
+        # reason stands: a re-run writes nothing, whatever its reason.
+        recorded = (
+            any(segment.strip().startswith(_BELOW_FLOOR_PREFIX)
+                for segment in qa_notes.split(";"))
+            if isinstance(qa_notes, str) else False
+        )
+        if not recorded:
+            manifest["qa_notes"] = (f"{qa_notes}; {note}"
+                                    if qa_notes is not None else note)
+            run_dir = os.path.dirname(os.path.abspath(self.manifest_path))
+            try:
+                fd, tmp_path = _tempfile.mkstemp(dir=run_dir,
+                                                 prefix="run_manifest.",
+                                                 suffix=".tmp")
+            except OSError as e:
+                self.errors.append(
+                    "Could not record the below-floor justification in "
+                    f"{self.manifest_path}: {e}"
+                )
+                return False
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    _json.dump(manifest, f, indent=2, ensure_ascii=False)
+                    f.write("\n")
+                # mkstemp creates 0600; keep the manifest's own mode so the
+                # rewrite changes only the file's content.
+                os.chmod(tmp_path,
+                         os.stat(self.manifest_path).st_mode & 0o777)
+                os.replace(tmp_path, self.manifest_path)
+            except OSError as e:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                self.errors.append(
+                    "Could not record the below-floor justification in "
+                    f"{self.manifest_path}: {e}"
+                )
+                return False
+        on_record = isinstance(qa_notes, str) and re.search(
+            re.escape(note) + r"(?=;|$)", qa_notes)
+        if recorded and not on_record:
+            # This run's note is not the text on record, so the WARN
+            # must not say it was written.
+            where = ("not written: an earlier below-floor justification "
+                     "is already recorded in run_manifest.json qa_notes "
+                     "and stands")
+        else:
+            where = "recorded in run_manifest.json qa_notes"
+        self.warnings.append(
+            f"Only {source_count} sources for {self.fmt} "
+            f"(floor: ≥{floor}) — {note} ({where})"
+        )
         return True
 
     def _check_broken_references(self) -> bool:
@@ -682,11 +820,15 @@ def main():
 Examples:
   python3 validate_report.py --report <run_dir>/report.md --format quick-brief
   python3 validate_report.py --report <run_dir>/report.md --manifest <run_dir>/run_manifest.json
+  python3 validate_report.py --report <run_dir>/report.md --manifest <run_dir>/run_manifest.json --allow-below-floor "only 8 sources exist for this niche topic"
 
 Exit codes:
   0  all checks passed (warnings allowed)
-  1  validation failed, or the report or manifest file was not found
-  2  command-line usage error (argparse convention)
+  1  validation failed (a bibliography below the format's source floor
+     fails unless --allow-below-floor records a justification), or the
+     report or manifest file was not found
+  2  command-line usage error (argparse convention; includes
+     --allow-below-floor with an empty reason)
         """
     )
 
@@ -716,7 +858,30 @@ Exit codes:
         )
     )
 
+    parser.add_argument(
+        '--allow-below-floor',
+        type=str,
+        default=None,
+        metavar='REASON',
+        help=(
+            'Deliver below the format\'s source floor with this recorded '
+            'justification: the run passes with a WARN naming the count, '
+            'the format, the floor and the reason, and with --manifest the '
+            'reason is recorded in the manifest\'s qa_notes as '
+            '"below floor justified: <reason>" (set when qa_notes is null, '
+            'appended after "; " otherwise). The first reason recorded '
+            'stands: a re-run with a different reason writes nothing, and '
+            'its WARN says so. Without --manifest the WARN '
+            'notes the reason is unrecorded. An empty reason is a usage '
+            'error (exit 2).'
+        )
+    )
+
     args = parser.parse_args()
+
+    if (args.allow_below_floor is not None
+            and not args.allow_below_floor.strip()):
+        parser.error('--allow-below-floor requires a non-empty reason')
 
     report_path = Path(args.report)
 
@@ -728,7 +893,9 @@ Exit codes:
     if manifest_path is not None and not manifest_path.exists():
         print(f"❌ ERROR: Manifest file not found: {manifest_path}")
         sys.exit(1)
-    validator = ReportValidator(report_path, fmt=args.format, manifest_path=manifest_path)
+    validator = ReportValidator(report_path, fmt=args.format,
+                                manifest_path=manifest_path,
+                                allow_below_floor=args.allow_below_floor)
     passed = validator.validate()
 
     sys.exit(0 if passed else 1)

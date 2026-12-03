@@ -108,10 +108,13 @@ compare PostgreSQL vs Supabase for a small team, comparison format
 turn these meeting notes into slides
 ```
 
-Before any work starts, the skill sends one menu of choices, described
-under [Use](#use), with its recommendation marked in each. Reply with
-your picks, or "use your recommendations". One choice is the depth,
-which sets roughly how long a run takes:
+Before any work starts, the skill asks for your choices — described
+under [Use](#use) — through the harness's question tool when it has
+one (pickable options, its recommendation marked in each), and
+otherwise sends one numbered menu as the fallback. Reply with your
+picks, or "use your recommendations", the menu answer that accepts
+every marked default. One choice is the depth, which sets roughly how
+long a run takes:
 
 | Depth | Best for | Takes about |
 |---|---|---|
@@ -162,8 +165,10 @@ network to verify its sources and quotes.
 Ask for research in plain language; the skill triggers on phrases like
 "deep research", "research report", "compare X vs Y" or "state of the art".
 Before any work starts it asks what you want — outputs, format, depth, theme,
-and how to treat contested topics — in one menu with its recommendations
-marked, then runs to delivery without further questions
+and how to treat contested topics — through the harness's question tool when
+it has one (pickable options, its recommendation marked in each), and
+otherwise sends one numbered menu as the fallback, its recommendations
+marked. Either way it then runs to delivery without further questions
 ([reference/intake.md](reference/intake.md)). It also triggers on "slide
 deck", "slides", "presentation", "PowerPoint", ".pptx", "make a deck", or
 "turn this into slides" — decks come from a research run, a report it already

@@ -143,11 +143,13 @@ renderer tests `tests/test_render_lib.py`, `tests/test_render_report.py`,
 
 ## Fonts
 
-The neutral theme embeds the Lato typeface. Lato is Copyright 2010-2014 by
+The neutral, slate and ink themes embed the Lato typeface. Lato is Copyright 2010-2014 by
 tyPoland Lukasz Dziedzic (team@latofonts.com) and is licensed under the
-SIL Open Font License, Version 1.1. The license is carried alongside the
+SIL Open Font License, Version 1.1. The license is carried alongside each
 theme at [themes/neutral/LICENSE-OFL.txt](themes/neutral/LICENSE-OFL.txt),
-and the font is embedded as WOFF in `themes/neutral/fonts.css`.
+[themes/slate/LICENSE-OFL.txt](themes/slate/LICENSE-OFL.txt) and
+[themes/ink/LICENSE-OFL.txt](themes/ink/LICENSE-OFL.txt), and the
+font is embedded as WOFF in each theme's `fonts.css`.
 
 ## Original work
 
@@ -156,6 +158,15 @@ and the font is embedded as WOFF in `themes/neutral/fonts.css`.
   visible text (script, style, template and comment code dropped, tags
   stripped, entities decoded, whitespace and quote characters normalised,
   word boundaries, case-sensitive), failing when nothing was checked.
+- `scripts/trace_citation.py`: citation trace — walks one report citation
+  `[N]` through the run's display-number map (registration order as the
+  legacy fallback) to the source row, its evidence rows and the saved
+  snapshot record from the run's append-only ledger, ending at the live
+  URL with a note on runs that predate snapshots.
+- `scripts/backfill_snapshots.py`: on-request snapshot backfill for
+  legacy runs — fetches a run's cited sources and saves their page text
+  through the quote-fidelity gate's write path, skipping sources that
+  already have a snapshot unless `--refresh` re-fetches them.
 - `scripts/readability_check.py`, `scripts/readability_window_check.py`:
   readability gate (shared bibliography rule; each bullet counts as its
   own sentence) and its threshold-transfer check.
@@ -176,6 +187,17 @@ and the font is embedded as WOFF in `themes/neutral/fonts.css`.
 - `scripts/output_location.py`: remembered output location — saves the
   Obsidian-vault choice in the user config and computes run folders,
   exiting 3 so the agent asks once when no choice is saved.
+- `scripts/run_gate_chain.py`: the Phase 8 gate chain as one command —
+  runs the documented chain steps on a run folder in order (the render
+  steps only when intake chose the HTML report), maps each gate's
+  documented exit codes, applies the no-network note and `qa_notes`
+  rules itself, forwards the below-floor escape, and fails the run as a
+  unit.
+- `scripts/library.py`: the run library — rebuilds `library.jsonl` at a
+  runs root from a scan of its run folders (the saved output location's
+  root by default, `--root` anywhere) and finds related runs by
+  normalized token overlap between a topic and each run's query,
+  skipping malformed or partial run folders with a note.
 - The fork-original renderer files listed under "Adopted engine" above.
 - `references/report-templates/discovery-catalog.md`,
   `references/discovery-criteria.md`, `schemas/discovery_project.schema.json`.
@@ -187,7 +209,9 @@ and the font is embedded as WOFF in `themes/neutral/fonts.css`.
   `tests/test_bibliography.py`, `tests/test_numbering.py`,
   `tests/test_readability_window_check.py`, `tests/test_schemas.py`,
   `tests/test_source_evaluator.py`, `tests/test_validate_report.py`,
-  `tests/test_verify_citations.py`, `tests/test_verify_citations_v2.py`
+  `tests/test_verify_citations.py`, `tests/test_verify_citations_v2.py`,
+  `tests/test_trace_citation.py`, `tests/test_backfill_snapshots.py`,
+  `tests/test_library.py`
   and `tests/schema_validator.py`; `tests/test_research_engine.py` from
   this initiative's research-engine repair; the documentation-contract
   tests `tests/test_*_docs.py` and `tests/test_attribution.py`.

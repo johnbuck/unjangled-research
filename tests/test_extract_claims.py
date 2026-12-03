@@ -1067,5 +1067,113 @@ class TestExtractionStamping(unittest.TestCase):
         self.assertEqual(len(current), 3)
 
 
+class TestDamagedClaimsStore(unittest.TestCase):
+    """Epic 6 story 3's follow-through (E6-R3): extract, list and stats
+    read claims.jsonl through jsonl_helpers.read_jsonl_guarded, so a line
+    that is valid JSON but not an object -- a string, a number, a
+    boolean, an array or null -- or a line that does not parse is exit 1,
+    stdout empty, one {"error": ...} line on stderr naming the store file
+    and its 1-based line number, no traceback, and claims.jsonl unchanged.
+    The lenient read_jsonl came before: extract reached r['claim_id'] and
+    crashed with TypeError (gate chain step 2 reported a crashed step with
+    the traceback echoed); list and stats crashed with AttributeError."""
+
+    DAMAGED = (('"a string"', 'string'), ('42', 'number'),
+               ('true', 'boolean'), ('[1, 2]', 'list'), ('null', 'null'))
+    # (the command's tokens, the subcommand its error names)
+    COMMANDS = (
+        (('extract', '--report', '{report}', '--dir', '{dir}'), 'extract'),
+        (('list', '--dir', '{dir}'), 'list'),
+        (('stats', '--dir', '{dir}'), 'stats'),
+    )
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.report_path = os.path.join(self.tmpdir, 'report.md')
+        with open(self.report_path, 'w') as f:
+            f.write(SAMPLE_REPORT)
+        run_ec('extract', '--report', self.report_path, '--dir', self.tmpdir)
+        with open(os.path.join(self.tmpdir, 'claims.jsonl'), 'rb') as f:
+            self.good = f.read()
+        self.assertTrue(self.good)
+
+    def damage(self, damaged_line: str) -> int:
+        """claims.jsonl as a blank line, its good rows, then the damaged
+        line: blank lines never shift the count. Returns the damaged
+        line's 1-based number."""
+        with open(os.path.join(self.tmpdir, 'claims.jsonl'), 'wb') as f:
+            f.write(b'\n' + self.good + damaged_line.encode('utf-8') + b'\n')
+        return self.good.count(b'\n') + 2
+
+    def assert_refused(self, args: tuple, line_no: int, reason_head: str,
+                       rerun: str) -> None:
+        path = os.path.join(self.tmpdir, 'claims.jsonl')
+        with open(path, 'rb') as f:
+            before = f.read()
+        argv = [a.format(report=self.report_path, dir=self.tmpdir)
+                for a in args]
+        result = run_ec_raw(*argv)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, '')
+        for word in ('Traceback', 'TypeError', 'AttributeError'):
+            self.assertNotIn(word, result.stderr)
+        lines = [l for l in result.stderr.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1, repr(result.stderr))
+        error = json.loads(lines[0])['error']
+        self.assertTrue(error.startswith(
+            f'{path} is malformed (line {line_no} {reason_head}'), error)
+        self.assertTrue(error.endswith(
+            f'; fix the file or re-create the run, then run {rerun} again'),
+            error)
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(), before)
+
+    def test_damaged_line_is_one_json_error_naming_store_and_line(self):
+        # every subcommand, every non-object shape: the error names the
+        # store path, the line and the JSON type
+        for args, rerun in self.COMMANDS:
+            for damaged, json_type in self.DAMAGED:
+                with self.subTest(command=rerun, line=damaged):
+                    line_no = self.damage(damaged)
+                    self.assert_refused(
+                        args, line_no,
+                        f'is not a JSON object (it is a JSON {json_type}))',
+                        rerun)
+
+    def test_unparsable_line_keeps_is_malformed_and_gains_the_line(self):
+        for args, rerun in self.COMMANDS:
+            with self.subTest(command=rerun):
+                line_no = self.damage('{oops')
+                self.assert_refused(args, line_no,
+                                    'is not valid JSON Lines (', rerun)
+
+    def test_blank_lines_do_not_shift_the_count_or_change_a_run(self):
+        # a blank first line and blank lines between the rows: every
+        # subcommand runs as on the plain store
+        with open(os.path.join(self.tmpdir, 'claims.jsonl'), 'wb') as f:
+            f.write(b'\n' + b'\n\n'.join(self.good.splitlines()) + b'\n')
+        self.assertGreater(run_ec('extract', '--report', self.report_path,
+                                  '--dir', self.tmpdir)['claims_skipped'], 0)
+        self.assertGreater(run_ec('list', '--dir', self.tmpdir)['count'], 0)
+        self.assertGreater(run_ec('stats', '--dir', self.tmpdir)['total'], 0)
+
+    def test_missing_claims_store_still_extracts(self):
+        # a run folder with no claims.jsonl yet: the guarded reader reads
+        # a missing store as empty, so the first extract writes it
+        os.remove(os.path.join(self.tmpdir, 'claims.jsonl'))
+        out = run_ec('extract', '--report', self.report_path,
+                     '--dir', self.tmpdir)
+        self.assertEqual(out['claims_added'], out['total_claims'])
+        self.assertGreater(out['claims_added'], 0)
+
+    def test_help_states_the_damaged_store_exit(self):
+        result = run_ec_raw('--help')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('Exit codes', result.stdout)
+        self.assertIn('not valid JSON', result.stdout)
+        self.assertIn('line number', result.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

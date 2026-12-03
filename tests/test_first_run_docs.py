@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""First-run doc checks (epic-first-run-docs entry 1, E4-R4/E4-R5/E4-R7).
+"""First-run doc checks (epic-first-run-docs entry 1, E4-R4/E4-R5/E4-R7;
+the intake wording from epic-follow-ups-from-review entry 4, E6-R4).
 
 Checked here, read-only over README.md and SKILL.md:
 
   1. README has a '## First run' section between '## Install' and
-     '## Use', holding a notes-to-slides example prompt and the
-     ask-once output-location sentence;
+     '## Use', holding a notes-to-slides example prompt, the
+     ask-once output-location sentence, and the intake sentence: the
+     choices are asked through the harness's question tool when it has
+     one, one numbered menu is the fallback, and "use your
+     recommendations" is the menu answer that accepts every marked
+     default;
   2. each depth's duration in the section equals SKILL.md's Mode
      Selection tree — parsed from SKILL.md, never hard-coded, bound to
      the mode name on one line;
@@ -22,11 +27,16 @@ Checked here, read-only over README.md and SKILL.md:
      the "Citations not checked" note is explained, and the topic
      folder name rule is stated;
   6. the Use section sends a deck made from the user's own notes to its
-     own run folder.
+     own run folder, and says the same intake rule as First run — the
+     question tool when the harness has one, the numbered menu as the
+     fallback — keeping "then runs to delivery without further
+     questions".
 
 Fails on ad1692e (no First run section) and on a scratch README with one
-duration changed. Read-only: reads docs and imports two scripts modules
-for the derived expectations; writes nothing and needs no network.
+duration changed; the two intake pins fail on the wording at 7e24f72
+("sends one menu of choices"). Read-only: reads docs and imports two
+scripts modules for the derived expectations; writes nothing and needs
+no network.
 """
 
 import os
@@ -85,16 +95,36 @@ def test_section_sits_between_install_and_use():
 
 
 def test_deck_prompt_and_ask_once_are_in_the_section():
+    """First run says intake asks through the harness's question tool
+    first (pickable options, the recommendation marked in each) and
+    sends one numbered menu only as the fallback, with "use your
+    recommendations" still the menu answer that accepts every marked
+    default (E6-R4). Fails on the earlier wording, "sends one menu of
+    choices"."""
     body = first_run_section()
+    flat = " ".join(body.split())
     assert re.search(r"(?i)\bnotes\b[^\n]*\bslides\b", body), (
         "the section needs a notes-to-slides example prompt")
     assert re.search(r"asks once", body), (
         "the section must say the output location is asked once")
     assert re.search(r"remembers the answer", body)
-    assert re.search(r"one\s+menu\s+of\s+choices", body) and \
-        "use your recommendations" in body, (
-        "the section must say the skill first sends one menu of choices "
-        "and how to accept its recommendations")
+    assert re.search(
+        r"Before any work starts.*?question tool when it has one", flat), (
+        "the section must say the skill asks for the choices through the "
+        "harness's question tool before any work, when the harness has one")
+    assert re.search(r"pickable options", flat) and \
+        re.search(r"recommendation marked", flat), (
+            "the section must say how the tool shows each choice")
+    assert "one numbered menu as the fallback" in flat, (
+        "the section must say one numbered menu is the fallback for a "
+        "harness without a question tool")
+    assert not re.search(r"one menu of choices|sends one menu\b", flat), (
+        "the section must not say the skill sends one menu: the menu is "
+        "the fallback, not the whole of intake")
+    assert "use your recommendations" in flat and \
+        "accepts every marked default" in flat, (
+            "the section must still name 'use your recommendations' as "
+            "the menu answer that accepts every marked default")
 
 
 def test_durations_match_skills_mode_tree():
@@ -196,6 +226,25 @@ def test_use_sends_decks_from_notes_to_their_own_run_folder():
         "run folder")
 
 
+def test_use_says_question_tool_first_with_the_menu_as_fallback():
+    """Use says the same intake rule as First run (E6-R4): the choices
+    are asked through the harness's question tool when it has one, one
+    numbered menu is the fallback, and the run then goes to delivery
+    without further questions."""
+    flat = " ".join(section(read(README), "## Use", "## Tests").split())
+    assert re.search(
+        r"Before any work starts.*?question tool when it has one", flat), (
+        "Use must say the choices are asked through the harness's "
+        "question tool before any work, when the harness has one")
+    assert "one numbered menu as the fallback" in flat, (
+        "Use must say one numbered menu is the fallback")
+    assert not re.search(r"\bin one menu\b", flat), (
+        "Use must not say the choices are asked in one menu: the menu "
+        "is the fallback")
+    assert "then runs to delivery without further questions" in flat, (
+        "Use must keep 'then runs to delivery without further questions'")
+
+
 if __name__ == "__main__":
     test_section_sits_between_install_and_use()
     test_deck_prompt_and_ask_once_are_in_the_section()
@@ -205,4 +254,5 @@ if __name__ == "__main__":
     test_both_layouts_come_from_output_location()
     test_section_marks_the_file_to_open_and_explains_the_record()
     test_use_sends_decks_from_notes_to_their_own_run_folder()
-    print("all 8 first-run doc checks ran and passed")
+    test_use_says_question_tool_first_with_the_menu_as_fallback()
+    print("all 9 first-run doc checks ran and passed")

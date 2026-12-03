@@ -233,6 +233,41 @@ class TestAddValidation(unittest.TestCase):
         self.assertEqual(out['status'], 'added')
         self.assertEqual(len(self.read_rows()), 1)
 
+    def test_damaged_sources_line_is_named_by_its_line(self):
+        # Epic 6 story 3's follow-through: the malformed-sources error
+        # names the damaged line's 1-based number (blank lines never
+        # shift the count) and what is wrong with it. An unparsable line
+        # stays "not valid JSON Lines" with no parser wording; the
+        # pinned parts of the line (cannot check source_id; the repair)
+        # are unchanged.
+        good = json.dumps({'source_id': 'abcdef0123456789',
+                           'canonical_locator': 'test://abcdef0123456789',
+                           'raw_url': 'https://example.com/abcdef0123456789'})
+        for payload, line_no, detail in (
+                (good + '\n\n[1]\n', 3, 'is not a JSON object (it is a JSON list)'),
+                ('"row"\n', 1, 'is not a JSON object (it is a JSON string)'),
+                ('\n' + good + '\n{"source_id": "abc', 3, 'is not valid JSON Lines'),
+        ):
+            with self.subTest(payload=payload):
+                with open(os.path.join(self.tmpdir, 'sources.jsonl'), 'w') as f:
+                    f.write(payload)
+                result = run_es_raw(
+                    'add', '--json', json.dumps({
+                        'source_id': 'abcdef0123456789', 'quote': 'Some quote.',
+                        'evidence_type': 'direct_quote',
+                    }), '--dir', self.tmpdir)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                err = json.loads(result.stderr)
+                self.assertIn(f'sources.jsonl is malformed (line {line_no} '
+                              f'{detail})', err['error'])
+                self.assertIn('cannot check source_id', err['error'])
+                self.assertIn('fix the file or re-create the run, then run '
+                              'add again', err['error'])
+                for word in ('Expecting', 'Unterminated', 'has no attribute'):
+                    self.assertNotIn(word, err['error'])
+                self.assertEqual(self.read_rows(), [])
+
 
 class TestAddJsonInput(unittest.TestCase):
     """E2-R7/F17: evidence_store.py add's --json input failures are one
@@ -493,6 +528,43 @@ class TestListAndExport(unittest.TestCase):
             self.assertIn('quote', row)
             self.assertIn('evidence_type', row)
             self.assertIn('captured_at', row)
+
+    def test_damaged_evidence_line_refuses_list_and_export(self):
+        # Epic 6 story 3's follow-through: list and export read
+        # evidence.jsonl through the guarded reader too, so a line that
+        # is valid JSON but not an object is exit 1 with one JSON error
+        # line naming the file and its 1-based line, and the store is
+        # left as it was. Before, the row reached r.get and crashed with
+        # AttributeError.
+        path = os.path.join(self.tmpdir, 'evidence.jsonl')
+        with open(path, 'rb') as f:
+            good = f.read()
+        line_no = good.count(b'\n') + 1
+        for sub in ('list', 'export'):
+            for damaged, json_type in (('null', 'null'), ('[1]', 'list'),
+                                       ('"x"', 'string')):
+                with self.subTest(sub=sub, line=damaged):
+                    with open(path, 'wb') as f:
+                        f.write(good + (damaged + '\n').encode('utf-8'))
+                    result = run_es_raw(sub, '--dir', self.tmpdir)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, '')
+                    for word in ('Traceback', 'AttributeError'):
+                        self.assertNotIn(word, result.stderr)
+                    lines = [l for l in result.stderr.splitlines() if l.strip()]
+                    self.assertEqual(len(lines), 1, repr(result.stderr))
+                    error = json.loads(lines[0])['error']
+                    self.assertIn(f'{path} is malformed (line {line_no} is not '
+                                  f'a JSON object (it is a JSON {json_type}))',
+                                  error)
+                    self.assertTrue(error.endswith(
+                        f'; fix the file or re-create the run, then run {sub} '
+                        'again'), error)
+                    with open(path, 'rb') as f:
+                        self.assertEqual(f.read(),
+                                         good + (damaged + '\n').encode('utf-8'))
+        with open(path, 'wb') as f:
+            f.write(good)
 
 
 class TestEvidenceID(unittest.TestCase):

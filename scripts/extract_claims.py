@@ -77,7 +77,6 @@ from jsonl_helpers import (  # noqa: E402
     fail_json as _fail,
     json_type_name,
     parse_json_arg,
-    read_jsonl,
     read_jsonl_guarded,
     require_run_dir,
 )
@@ -372,6 +371,11 @@ def cmd_extract(args: argparse.Namespace) -> None:
     extraction_id and doc_position): claims.jsonl stays append-only, and
     the latest extraction is exactly the current report, so consumers
     (cited-order numbering) never mix rows from older extractions.
+
+    The store is read through the shared guarded reader before anything
+    is appended: a claims.jsonl line that is not valid JSON or not a
+    JSON object is one {"error": ...} line naming the file and its
+    line, exit 1, with nothing written.
     """
     report_path = args.report
     if not os.path.exists(report_path):
@@ -382,7 +386,9 @@ def cmd_extract(args: argparse.Namespace) -> None:
         markdown = f.read()
 
     claims_path = os.path.join(args.dir, 'claims.jsonl')
-    existing_ids = {r['claim_id'] for r in read_jsonl(claims_path)}
+    existing_ids = {r['claim_id']
+                    for r in read_jsonl_guarded(claims_path, 'extract')
+                    if r.get('claim_id')}
 
     # Drop the bibliography section by the shared rule (E1-R1) before
     # splitting into sections: its entries are citations, not claims, and
@@ -500,7 +506,7 @@ def cmd_add(args: argparse.Namespace) -> None:
 def cmd_list(args: argparse.Namespace) -> None:
     """List the latest extraction's claims with optional filters."""
     claims_path = os.path.join(args.dir, 'claims.jsonl')
-    rows = latest_extraction_rows(read_jsonl(claims_path))
+    rows = latest_extraction_rows(read_jsonl_guarded(claims_path, 'list'))
 
     # Filters apply within the latest extraction; filtering first would
     # recompute "latest" over the filtered rows and could resurrect an
@@ -518,7 +524,7 @@ def cmd_list(args: argparse.Namespace) -> None:
 def cmd_stats(args: argparse.Namespace) -> None:
     """Show claim statistics for the latest extraction."""
     claims_path = os.path.join(args.dir, 'claims.jsonl')
-    unique = latest_extraction_rows(read_jsonl(claims_path))
+    unique = latest_extraction_rows(read_jsonl_guarded(claims_path, 'stats'))
 
     by_type = {}
     by_status = {}
@@ -555,7 +561,10 @@ def main() -> None:
             '     with --json that is not valid JSON, not an object or not\n'
             '     UTF-8 text, a required field missing or wrongly typed, an\n'
             '     unusable --dir, or add without text — each reported as\n'
-            '     one {"error": ...} JSON line on stderr\n'
+            '     one {"error": ...} JSON line on stderr. Any subcommand\n'
+            '     also exits 1 when a claims.jsonl line is not valid JSON\n'
+            '     or not a JSON object: one {"error": ...} line names the\n'
+            '     file and its line number, and nothing is written\n'
             '  2  command-line usage error (argparse convention)'
         ),
     )

@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2098,6 +2099,355 @@ class TestCanonicalization(unittest.TestCase):
         canonicalize_locator = self.canonicalize
         result = canonicalize_locator('https://example.com/page/')
         self.assertFalse(result.endswith('/'))
+
+
+class TestDamagedStoreLines(unittest.TestCase):
+    """Epic 6 story 3 (E6-R3), as the reviewer extended it to this
+    script: assign-display-numbers (plain and --cited-order),
+    export-bibliography and renumber-report read sources.jsonl and
+    claims.jsonl through jsonl_helpers.read_jsonl_guarded, so a line
+    that is valid JSON but not an object -- a string, a number, a
+    boolean, an array or null -- or a line that does not parse is the
+    register-source error contract (assert_json_error_line): exit 1,
+    stdout empty, one {"error": ...} line on stderr naming the store
+    file and its 1-based line number, no traceback, nothing written.
+    The lenient read_jsonl came before: the row reached row.get and the
+    command crashed with AttributeError (gate chain step 1 reported a
+    crashed step with the traceback echoed). An absent store keeps its
+    rule: the guarded reader reads a missing file as empty."""
+
+    DAMAGED = (('"a string"', 'string'), ('42', 'number'),
+               ('true', 'boolean'), ('[1, 2]', 'list'), ('null', 'null'))
+
+    # (the command's own tokens, the subcommand its error names, the
+    # stores it reads)
+    COMMANDS = (
+        (('assign-display-numbers',), 'assign-display-numbers',
+         ('sources.jsonl',)),
+        (('assign-display-numbers', '--cited-order', '--force'),
+         'assign-display-numbers', ('sources.jsonl', 'claims.jsonl')),
+        (('export-bibliography', '--style', 'markdown'),
+         'export-bibliography', ('sources.jsonl',)),
+        (('renumber-report',), 'renumber-report',
+         ('sources.jsonl', 'claims.jsonl')),
+    )
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        run_cm('init-run', '--out-dir', self.tmpdir, '--query', 'damaged')
+        self.sid = run_cm('register-source', '--json', json.dumps({
+            'raw_url': 'https://example.com/damaged', 'title': 'Damaged',
+        }), '--dir', self.tmpdir)['source_id']
+        run_cm('assign-display-numbers', '--dir', self.tmpdir)
+        with open(os.path.join(self.tmpdir, 'claims.jsonl'), 'w') as f:
+            f.write(json.dumps({
+                'claim_id': 'a' * 16, 'section_id': 'summary',
+                'text': 'x ' * 20, 'claim_type': 'factual',
+                'cited_source_ids': [self.sid], 'evidence_ids': [],
+                'support_status': 'unverified',
+                'extraction_id': '2026-01-01T00:00:00', 'doc_position': 1,
+            }) + '\n')
+        with open(os.path.join(self.tmpdir, 'report.md'), 'w') as f:
+            f.write('# Damaged\n\nA claim [1].\n')
+        # every file as setUp left it, so each case starts clean
+        self.pristine = {}
+        for name in os.listdir(self.tmpdir):
+            with open(os.path.join(self.tmpdir, name), 'rb') as f:
+                self.pristine[name] = f.read()
+
+    def damage(self, store, damaged_line):
+        """Every file back as setUp left it, then the store rewritten as
+        a blank line, its good lines, then the damaged line: blank lines
+        never shift the count. Returns the damaged line's 1-based
+        number."""
+        for name, content in self.pristine.items():
+            with open(os.path.join(self.tmpdir, name), 'wb') as f:
+                f.write(content)
+        good = self.pristine[store].decode('utf-8')
+        with open(os.path.join(self.tmpdir, store), 'w') as f:
+            f.write('\n' + good + damaged_line + '\n')
+        return good.count('\n') + 2
+
+    def tree_state(self):
+        state = {}
+        for name in sorted(os.listdir(self.tmpdir)):
+            path = os.path.join(self.tmpdir, name)
+            if os.path.isfile(path):
+                st = os.stat(path)
+                state[name] = (st.st_size, st.st_mtime_ns)
+        return state
+
+    def assert_refused(self, args, store, line_no, reason_head, rerun):
+        """The command exits 1 with the one JSON error line -- '<store>
+        is malformed (line <n> <reason_head>...); fix the file or
+        re-create the run, then run <rerun> again' -- and the run
+        folder is untouched."""
+        before = self.tree_state()
+        result = run_cm_raw(*args, '--dir', self.tmpdir)
+        error = assert_json_error_line(result)
+        self.assertTrue(error.startswith(
+            f'{os.path.join(self.tmpdir, store)} is malformed '
+            f'(line {line_no} {reason_head}'), error)
+        self.assertTrue(error.endswith(
+            f'; fix the file or re-create the run, then run {rerun} again'),
+            error)
+        self.assertEqual(self.tree_state(), before)
+
+    def test_damaged_line_is_one_json_error_naming_store_and_line(self):
+        # every command, every store it reads, every non-object shape:
+        # the error names the store path, the line and the JSON type
+        for args, rerun, stores in self.COMMANDS:
+            for store in stores:
+                for damaged, json_type in self.DAMAGED:
+                    with self.subTest(command=rerun, args=args, store=store,
+                                      line=damaged):
+                        line_no = self.damage(store, damaged)
+                        self.assert_refused(
+                            args, store, line_no,
+                            f'is not a JSON object (it is a JSON {json_type}))',
+                            rerun)
+
+    def test_unparsable_line_keeps_is_malformed_and_gains_the_line(self):
+        for args, rerun, stores in self.COMMANDS:
+            for store in stores:
+                with self.subTest(command=rerun, args=args, store=store):
+                    line_no = self.damage(store, '{oops')
+                    self.assert_refused(
+                        args, store, line_no,
+                        'is not valid JSON Lines (', rerun)
+
+    def test_plain_mode_does_not_read_claims(self):
+        # registration-order mode reads sources.jsonl only: a damaged
+        # claims.jsonl is not its business, and the map prints as before
+        self.damage('claims.jsonl', 'null')
+        result = run_cm_raw('assign-display-numbers', '--dir', self.tmpdir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(json.loads(result.stdout), {self.sid: 1})
+
+    def test_missing_claims_store_keeps_its_own_error(self):
+        # read_jsonl_guarded reads a missing store as empty, so an absent
+        # claims.jsonl under --cited-order is still "no extraction rows"
+        os.remove(os.path.join(self.tmpdir, 'claims.jsonl'))
+        result = run_cm_raw('assign-display-numbers', '--dir', self.tmpdir,
+                            '--cited-order')
+        assert_json_error_line(result, 'no extraction rows')
+
+    def test_cli_damaged_sources_line_is_one_json_error_line(self):
+        """The real subprocess on the chain's step 1 command, as
+        run_gate_chain meets it: one stderr line, nothing on stdout."""
+        line_no = self.damage('sources.jsonl', '42')
+        result = subprocess.run(
+            [sys.executable, SCRIPT, 'assign-display-numbers',
+             '--dir', self.tmpdir],
+            capture_output=True, text=True,
+        )
+        error = assert_json_error_line(result)
+        self.assertEqual(
+            error,
+            f'{os.path.join(self.tmpdir, "sources.jsonl")} is malformed '
+            f'(line {line_no} is not a JSON object (it is a JSON number)); '
+            'fix the file or re-create the run, then run '
+            'assign-display-numbers again')
+
+    def test_export_refuses_a_source_row_without_source_id(self):
+        """Story 6.3's follow-through: a source row that is an object
+        with no usable source_id -- absent, null, empty or not a string
+        -- is refused by export-bibliography (markdown and json alike)
+        with the same contract: exit 1, stdout empty, one JSON error
+        line naming the store and the row's 1-based line, nothing
+        written. Before, the row reached src['source_id'] and raised
+        KeyError. A row that carries a source_id exports as before."""
+        for row, reason in (
+                ('{"title": "No id"}', "has no 'source_id'"),
+                ('{"source_id": null, "title": "Null id"}', "has no 'source_id'"),
+                ('{"source_id": "", "title": "Empty id"}', "has no 'source_id'"),
+                ('{"source_id": 7, "title": "Number id"}',
+                 "has a 'source_id' that is not a string (it is a JSON number)")):
+            for style in ('markdown', 'json'):
+                with self.subTest(row=row, style=style):
+                    line_no = self.damage('sources.jsonl', row)
+                    self.assert_refused(
+                        ('export-bibliography', '--style', style),
+                        'sources.jsonl', line_no, reason, 'export-bibliography')
+        # the rows that carry a source_id are still what the export reads
+        # once the damaged row is gone (no saved map: registration order
+        # numbers every row)
+        self.damage('sources.jsonl', '{"source_id": "mnopqrstuvwx1234", '
+                                      '"title": "Second"}')
+        os.remove(os.path.join(self.tmpdir, 'display_numbers.json'))
+        out = run_cm('export-bibliography', '--dir', self.tmpdir,
+                     '--style', 'markdown')
+        self.assertIn('[1] (n.d.). "Damaged".', out)
+        self.assertIn('[2] (n.d.). "Second".', out)
+
+
+class TestDamagedDisplayMap(unittest.TestCase):
+    """Epic 7 story 2 (E7-R6): a display_numbers.json that is not valid
+    JSON, or is valid JSON but not an object, is refused by every
+    citation_manager.py command that reads the map -- assign-display-numbers
+    (plain and --cited-order), export-bibliography (markdown and json) and
+    renumber-report -- with the register-source error contract: exit 1,
+    stdout empty, one {"error": ...} line on stderr naming the file and
+    the repair (delete or fix the file, then run assign-display-numbers
+    to write a fresh map), no traceback, the run folder untouched.
+    Before this story load_display_map read the file bare: 'not json'
+    tracebacked with JSONDecodeError, '"x"' and 42 crashed on .items(),
+    and '[]' or null let assign-display-numbers number afresh and write a
+    fresh map over the damaged one -- a report's [N] markers may already
+    use its numbers, so the command refuses instead."""
+
+    # (the file's text, the reason the error names)
+    DAMAGED = (
+        ('not json', 'is not valid JSON ('),
+        ('[]', 'is not a JSON object (it is a JSON list)'),
+        ('"x"', 'is not a JSON object (it is a JSON string)'),
+        ('42', 'is not a JSON object (it is a JSON number)'),
+        ('null', 'is not a JSON object (it is a JSON null)'),
+    )
+
+    # (the command's own tokens, the subcommand its error names)
+    COMMANDS = (
+        (('assign-display-numbers',), 'assign-display-numbers'),
+        (('assign-display-numbers', '--cited-order', '--force'),
+         'assign-display-numbers'),
+        (('export-bibliography', '--style', 'markdown'), 'export-bibliography'),
+        (('export-bibliography', '--style', 'json'), 'export-bibliography'),
+        (('renumber-report',), 'renumber-report'),
+    )
+
+    REPAIR = ('; delete or fix the file, then run "citation_manager.py '
+              'assign-display-numbers --dir <run>" to write a fresh map')
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        run_cm('init-run', '--out-dir', self.tmpdir, '--query', 'damaged map')
+        self.sid = run_cm('register-source', '--json', json.dumps({
+            'raw_url': 'https://example.com/damaged-map', 'title': 'Damaged Map',
+        }), '--dir', self.tmpdir)['source_id']
+        run_cm('assign-display-numbers', '--dir', self.tmpdir)
+        with open(os.path.join(self.tmpdir, 'claims.jsonl'), 'w') as f:
+            f.write(json.dumps({
+                'claim_id': 'b' * 16, 'section_id': 'summary',
+                'text': 'x ' * 20, 'claim_type': 'factual',
+                'cited_source_ids': [self.sid], 'evidence_ids': [],
+                'support_status': 'unverified',
+                'extraction_id': '2026-01-01T00:00:00', 'doc_position': 1,
+            }) + '\n')
+        with open(os.path.join(self.tmpdir, 'report.md'), 'w') as f:
+            f.write('# Damaged\n\nA claim [1].\n')
+        self.map_path = os.path.join(self.tmpdir, 'display_numbers.json')
+        # every file as setUp left it, so each case starts clean
+        self.pristine = {}
+        for name in os.listdir(self.tmpdir):
+            with open(os.path.join(self.tmpdir, name), 'rb') as f:
+                self.pristine[name] = f.read()
+
+    def damage_map(self, text: str) -> None:
+        """Every file back as setUp left it, then display_numbers.json
+        rewritten as the damaged text."""
+        for name, content in self.pristine.items():
+            with open(os.path.join(self.tmpdir, name), 'wb') as f:
+                f.write(content)
+        with open(self.map_path, 'w') as f:
+            f.write(text)
+
+    def tree_state(self) -> dict:
+        state = {}
+        for name in sorted(os.listdir(self.tmpdir)):
+            path = os.path.join(self.tmpdir, name)
+            if os.path.isfile(path):
+                st = os.stat(path)
+                state[name] = (st.st_size, st.st_mtime_ns)
+        return state
+
+    def assert_refused(self, args: tuple, reason: str) -> None:
+        """exit 1; stdout empty; exactly one stderr line, JSON, reading
+        '<map path> <reason>...; delete or fix the file, then run
+        "citation_manager.py assign-display-numbers --dir <run>" to write
+        a fresh map'; no traceback; the run folder untouched."""
+        before = self.tree_state()
+        result = run_cm_raw(*args, '--dir', self.tmpdir)
+        error = assert_json_error_line(result)
+        for word in ('JSONDecodeError', 'AttributeError', 'TypeError',
+                     'ValueError'):
+            self.assertNotIn(word, result.stderr)
+        self.assertTrue(error.startswith(f'{self.map_path} {reason}'), error)
+        self.assertTrue(error.endswith(self.REPAIR), error)
+        self.assertEqual(self.tree_state(), before)
+
+    def test_damaged_map_is_one_json_error_naming_file_and_repair(self):
+        # every command, every damaged shape: the error names the map
+        # path, the defect and the repair
+        for args, command in self.COMMANDS:
+            for text, reason in self.DAMAGED:
+                with self.subTest(command=command, args=args, map=text):
+                    self.damage_map(text)
+                    self.assert_refused(args, reason)
+
+    def test_not_json_names_the_parser_position(self):
+        self.damage_map('not json')
+        result = run_cm_raw('assign-display-numbers', '--dir', self.tmpdir)
+        error = assert_json_error_line(result)
+        self.assertEqual(
+            error,
+            f'{self.map_path} is not valid JSON (Expecting value: line 1 '
+            'column 1 (char 0))' + self.REPAIR)
+
+    def test_assign_display_numbers_never_writes_over_a_damaged_map(self):
+        """The rule of keeping every saved number needs the saved map:
+        on '[]' and null (which read as empty before) and on every other
+        damaged shape the command writes nothing -- the damaged file is
+        byte for byte what it was."""
+        for text, reason in self.DAMAGED:
+            with self.subTest(map=text):
+                self.damage_map(text)
+                self.assert_refused(('assign-display-numbers',), reason)
+                with open(self.map_path, 'rb') as f:
+                    self.assertEqual(f.read(), text.encode('utf-8'))
+
+    def test_cli_step_1_command_as_the_chain_meets_it(self):
+        """The real subprocess on the chain's step 1 command: one stderr
+        line, nothing on stdout."""
+        self.damage_map('[]')
+        result = subprocess.run(
+            [sys.executable, SCRIPT, 'assign-display-numbers',
+             '--dir', self.tmpdir],
+            capture_output=True, text=True,
+        )
+        error = assert_json_error_line(result)
+        self.assertEqual(
+            error,
+            f'{self.map_path} is not a JSON object (it is a JSON list)'
+            + self.REPAIR)
+
+    def test_the_repair_the_error_names_works(self):
+        # deleting the damaged file and running step 1 again writes a
+        # fresh map: the repair the error names is the real one
+        self.damage_map('not json')
+        assert_json_error_line(
+            run_cm_raw('renumber-report', '--dir', self.tmpdir))
+        os.remove(self.map_path)
+        self.assertEqual(run_cm('assign-display-numbers', '--dir', self.tmpdir),
+                         {self.sid: 1})
+
+    def test_help_lists_the_cause_under_exit_1(self):
+        # each command's own --help names the map under exit 1 (the
+        # text squashed, so argparse's wrapping cannot hide a phrase)
+        for argv in (['assign-display-numbers', '--help'],
+                     ['export-bibliography', '--help'],
+                     ['renumber-report', '--help']):
+            with self.subTest(argv=argv):
+                result = run_cm_raw(*argv)
+                self.assertEqual(result.returncode, 0)
+                text = re.sub(r'\s+', ' ', result.stdout)
+                self.assertIn('Exit codes:', text)
+                self.assertIn('; 1 ', text)
+                self.assertIn('display_numbers.json', text)
+                self.assertIn('not valid JSON', text)
+                self.assertIn('not a JSON object', text)
 
 
 if __name__ == '__main__':

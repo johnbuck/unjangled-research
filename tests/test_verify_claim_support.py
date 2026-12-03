@@ -826,6 +826,16 @@ class TemplateChainCase(unittest.TestCase):
     def report_text(self) -> str:
         return self.REPORT_TEXT
 
+    def manifest_theme(self) -> str:
+        """The chain section's <theme>: intake.theme in the run manifest,
+        neutral when the run records none (these fixtures record no
+        intake)."""
+        with open(self.manifest, encoding='utf-8') as f:
+            manifest = json.load(f)
+        intake = manifest.get('intake')
+        theme = intake.get('theme') if isinstance(intake, dict) else None
+        return theme if isinstance(theme, str) and theme else 'neutral'
+
     def run_chain(self):
         """The doc's chain commands, in the doc's order, network mocked.
         Returns [(step_no, script, code, stdout, stderr)]."""
@@ -834,7 +844,8 @@ class TemplateChainCase(unittest.TestCase):
         results = []
         for i, cmd in enumerate(commands, 1):
             tokens = cmd.replace('<run_dir>', self.run_dir) \
-                        .replace('<format>', self.FORMAT).split()
+                        .replace('<format>', self.FORMAT) \
+                        .replace('<theme>', self.manifest_theme()).split()
             module = MODULES[os.path.basename(tokens[1])]
             argv = [os.path.splitext(os.path.basename(tokens[1]))[0]] + tokens[2:]
             code, out, err = run_gate(module, argv)
@@ -932,7 +943,7 @@ This comparison weighs a daily two-question cadence against a weekly aggregate c
 
 ### Daily two-question cadence
 
-The daily cadence closes each lesson with two questions on the material just covered [1]. It lifts retention of covered material across classrooms and keeps completion under three minutes per ticket [1]. Same-day feedback moved subsequent accuracy more than end-of-week marking [6]. The planning load runs high in the first month and settles afterwards [2].
+The daily cadence closes each lesson with two questions on the material just covered [1]. It lifts retention of covered material across classrooms and keeps completion under three minutes per ticket [1]. Same-day feedback moved subsequent accuracy more than end-of-week marking [6]. The planning load runs high in the first month and settles afterwards [2]. Worked examples embedded in the tickets cut error rates for novice skills [5].
 
 **Pros**:
 - Lifts retention of covered material across classrooms [1].
@@ -1543,6 +1554,291 @@ class TestStrictPassUnchanged(unittest.TestCase):
         self.assertEqual(out['factual_unsupported'], 1)
 
 
+class TestDamagedStoreLines(unittest.TestCase):
+    """Epic 6 story 3 (E6-R3), as the reviewer extended it to this
+    script: link, verify and report read claims.jsonl, evidence.jsonl
+    and sources.jsonl through jsonl_helpers.read_jsonl_guarded, so a
+    line that is valid JSON but not an object -- a string, a number, a
+    boolean, an array or null -- or a line that does not parse is exit 1
+    with stdout empty and one {"error": ...} line on stderr naming the
+    store file and its 1-based line number, no traceback, and nothing
+    written. The script's private read_jsonl came before: the row
+    reached row.get and the command crashed with AttributeError (gate
+    chain step 3 reported a crashed step with the traceback echoed).
+    verify's exit 1 keeps its meaning for unsupported claims; a damaged
+    store is the other exit-1 cause, and the JSON line says which."""
+
+    DAMAGED = (('"a string"', 'string'), ('42', 'number'),
+               ('true', 'boolean'), ('[1, 2]', 'list'), ('null', 'null'))
+    # (the command's tokens, the subcommand its error names, the stores
+    # it reads)
+    COMMANDS = (
+        (('link',), 'link',
+         ('claims.jsonl', 'evidence.jsonl', 'sources.jsonl')),
+        (('verify', '--strict'), 'verify',
+         ('claims.jsonl', 'evidence.jsonl', 'sources.jsonl')),
+        (('report',), 'report', ('claims.jsonl',)),
+    )
+    QUOTE = 'Retention of covered material rose across the trial classrooms.'
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        write_jsonl(os.path.join(self.tmpdir, 'sources.jsonl'), [
+            {'source_id': 'src_first_reg', 'title': 'Registered first'},
+            {'source_id': 'src_second_reg', 'title': 'Registered second'},
+        ])
+        write_jsonl(os.path.join(self.tmpdir, 'evidence.jsonl'), [
+            {'evidence_id': 'ev_001', 'source_id': 'src_first_reg',
+             'quote': self.QUOTE, 'evidence_type': 'direct_quote'},
+        ])
+        write_jsonl(os.path.join(self.tmpdir, 'claims.jsonl'), [
+            {'claim_id': 'clm_dmg_001', 'section_id': 'finding_1',
+             'text': self.QUOTE, 'claim_type': 'factual',
+             'cited_source_ids': ['src_first_reg'],
+             'evidence_ids': ['ev_001'], 'support_status': 'unverified'},
+        ])
+        with open(os.path.join(self.tmpdir, 'display_numbers.json'), 'w') as f:
+            json.dump({'src_first_reg': 1, 'src_second_reg': 2}, f)
+        # every file as setUp left it, so each case starts clean
+        self.pristine = {}
+        for name in os.listdir(self.tmpdir):
+            with open(os.path.join(self.tmpdir, name), 'rb') as f:
+                self.pristine[name] = f.read()
+
+    def damage(self, store: str, damaged_line: str) -> int:
+        """Every file back as setUp left it, then the store rewritten as
+        a blank line, its good lines, then the damaged line: blank lines
+        never shift the count. Returns the damaged line's 1-based
+        number."""
+        for name, content in self.pristine.items():
+            with open(os.path.join(self.tmpdir, name), 'wb') as f:
+                f.write(content)
+        good = self.pristine[store].decode('utf-8')
+        with open(os.path.join(self.tmpdir, store), 'w') as f:
+            f.write('\n' + good + damaged_line + '\n')
+        return good.count('\n') + 2
+
+    def tree_state(self) -> dict:
+        state = {}
+        for name in sorted(os.listdir(self.tmpdir)):
+            path = os.path.join(self.tmpdir, name)
+            if os.path.isfile(path):
+                st = os.stat(path)
+                state[name] = (st.st_size, st.st_mtime_ns)
+        return state
+
+    def assert_refused(self, args: tuple, store: str, line_no: int,
+                       reason_head: str, rerun: str) -> None:
+        """exit 1; stdout empty; exactly one stderr line, JSON, reading
+        '<store> is malformed (line <n> <reason_head>...); fix the file
+        or re-create the run, then run <rerun> again'; nothing written."""
+        before = self.tree_state()
+        result = run_vcs_raw(*args, '--dir', self.tmpdir)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, '')
+        for word in ('Traceback', 'AttributeError', 'TypeError'):
+            self.assertNotIn(word, result.stderr)
+        lines = [l for l in result.stderr.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1, repr(result.stderr))
+        error = json.loads(lines[0])['error']
+        self.assertTrue(error.startswith(
+            f'{os.path.join(self.tmpdir, store)} is malformed '
+            f'(line {line_no} {reason_head}'), error)
+        self.assertTrue(error.endswith(
+            f'; fix the file or re-create the run, then run {rerun} again'),
+            error)
+        self.assertEqual(self.tree_state(), before)
+
+    def test_damaged_line_is_one_json_error_naming_store_and_line(self):
+        # every command, every store it reads, every non-object shape:
+        # the error names the store path, the line and the JSON type
+        for args, rerun, stores in self.COMMANDS:
+            for store in stores:
+                for damaged, json_type in self.DAMAGED:
+                    with self.subTest(command=rerun, store=store,
+                                      line=damaged):
+                        line_no = self.damage(store, damaged)
+                        self.assert_refused(
+                            args, store, line_no,
+                            f'is not a JSON object (it is a JSON {json_type}))',
+                            rerun)
+
+    def test_unparsable_line_keeps_is_malformed_and_gains_the_line(self):
+        for args, rerun, stores in self.COMMANDS:
+            for store in stores:
+                with self.subTest(command=rerun, store=store):
+                    line_no = self.damage(store, '{oops')
+                    self.assert_refused(
+                        args, store, line_no,
+                        'is not valid JSON Lines (', rerun)
+
+    def test_blank_lines_in_every_store_are_skipped(self):
+        # a blank first line and a blank line between the rows of every
+        # store: still three stores of good rows, so every subcommand
+        # runs as on the plain fixture (verify without --strict exits 0
+        # whatever the JSON says)
+        for name in ('sources.jsonl', 'evidence.jsonl', 'claims.jsonl'):
+            rows = self.pristine[name].decode('utf-8').splitlines()
+            with open(os.path.join(self.tmpdir, name), 'w') as f:
+                f.write('\n' + '\n\n'.join(rows) + '\n')
+        linked = run_vcs('link', '--dir', self.tmpdir)
+        self.assertEqual(linked['display_map'], 'display_numbers.json')
+        self.assertEqual(run_vcs('verify', '--dir', self.tmpdir)['status'],
+                         'pass')
+        report = run_vcs('report', '--dir', self.tmpdir)
+        self.assertIn('**Total claims:** 1', report)
+
+    def test_help_states_the_damaged_store_exit(self):
+        # the exit-code list names the second exit-1 cause on the main
+        # help and on verify's own
+        for argv in (['--help'], ['verify', '--help']):
+            with self.subTest(argv=argv):
+                result = run_vcs_raw(*argv)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn('not a JSON object', result.stdout)
+                self.assertIn('line number', result.stdout)
+
+
+class TestDamagedDisplayMap(unittest.TestCase):
+    """Epic 7 story 2 (E7-R6): link reads the run's display_numbers.json
+    through the shared map reader, so a map that is not valid JSON, or
+    is valid JSON but not an object -- 'not json', [], "x", 42, null --
+    is exit 1 with stdout empty and one {"error": ...} line on stderr
+    naming the file and the repair (delete or fix the file, then run
+    citation_manager.py assign-display-numbers to write a fresh map), no
+    Traceback, JSONDecodeError or AttributeError, and the run folder
+    untouched. Before this story load_display_map read the file bare:
+    'not json' tracebacked with JSONDecodeError and every other shape
+    crashed on .items() (gate chain steps 3 and 7 reported a crashed
+    step with the traceback echoed)."""
+
+    # (the file's text, the reason the error names)
+    DAMAGED = (
+        ('not json', 'is not valid JSON ('),
+        ('[]', 'is not a JSON object (it is a JSON list)'),
+        ('"x"', 'is not a JSON object (it is a JSON string)'),
+        ('42', 'is not a JSON object (it is a JSON number)'),
+        ('null', 'is not a JSON object (it is a JSON null)'),
+    )
+
+    REPAIR = ('; delete or fix the file, then run "citation_manager.py '
+              'assign-display-numbers --dir <run>" to write a fresh map')
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        write_jsonl(os.path.join(self.tmpdir, 'sources.jsonl'), [
+            {'source_id': 'src_first_reg', 'title': 'Registered first'},
+        ])
+        write_jsonl(os.path.join(self.tmpdir, 'evidence.jsonl'), [
+            {'evidence_id': 'ev_001', 'source_id': 'src_first_reg',
+             'quote': 'Retention of covered material rose across the trial '
+                      'classrooms.',
+             'evidence_type': 'direct_quote'},
+        ])
+        write_jsonl(os.path.join(self.tmpdir, 'claims.jsonl'), [
+            {'claim_id': 'clm_map_001', 'section_id': 'finding_1',
+             'text': 'Retention of covered material rose across the trial '
+                     'classrooms.',
+             'claim_type': 'factual', 'cited_source_ids': [],
+             'evidence_ids': [], 'support_status': 'unverified',
+             '_citation_numbers': [1]},
+        ])
+        self.map_path = os.path.join(self.tmpdir, 'display_numbers.json')
+        with open(self.map_path, 'w') as f:
+            json.dump({'src_first_reg': 1}, f)
+        # every file as setUp left it, so each case starts clean
+        self.pristine = {}
+        for name in os.listdir(self.tmpdir):
+            with open(os.path.join(self.tmpdir, name), 'rb') as f:
+                self.pristine[name] = f.read()
+
+    def damage_map(self, text: str) -> None:
+        for name, content in self.pristine.items():
+            with open(os.path.join(self.tmpdir, name), 'wb') as f:
+                f.write(content)
+        with open(self.map_path, 'w') as f:
+            f.write(text)
+
+    def tree_state(self) -> dict:
+        state = {}
+        for name in sorted(os.listdir(self.tmpdir)):
+            path = os.path.join(self.tmpdir, name)
+            if os.path.isfile(path):
+                st = os.stat(path)
+                state[name] = (st.st_size, st.st_mtime_ns)
+        return state
+
+    def assert_refused(self, text: str, reason: str) -> None:
+        before = self.tree_state()
+        result = run_vcs_raw('link', '--dir', self.tmpdir)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, '')
+        for word in ('Traceback', 'JSONDecodeError', 'AttributeError',
+                     'TypeError', 'ValueError'):
+            self.assertNotIn(word, result.stderr, word)
+        lines = [l for l in result.stderr.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1, repr(result.stderr))
+        error = json.loads(lines[0])['error']
+        self.assertTrue(error.startswith(f'{self.map_path} {reason}'), error)
+        self.assertTrue(error.endswith(self.REPAIR), error)
+        self.assertEqual(self.tree_state(), before)
+
+    def test_damaged_map_is_one_json_error_naming_file_and_repair(self):
+        for text, reason in self.DAMAGED:
+            with self.subTest(map=text):
+                self.damage_map(text)
+                self.assert_refused(text, reason)
+
+    def test_not_json_names_the_parser_position(self):
+        self.damage_map('not json')
+        result = run_vcs_raw('link', '--dir', self.tmpdir)
+        lines = [l for l in result.stderr.splitlines() if l.strip()]
+        self.assertEqual(
+            json.loads(lines[0])['error'],
+            f'{self.map_path} is not valid JSON (Expecting value: line 1 '
+            'column 1 (char 0))' + self.REPAIR)
+
+    def test_link_writes_nothing_over_the_damaged_map_or_the_claims(self):
+        # link rewrites claims.jsonl on success: on a damaged map the
+        # claims keep their unresolved markers and the map keeps its bytes
+        for text, reason in self.DAMAGED:
+            with self.subTest(map=text):
+                self.damage_map(text)
+                self.assert_refused(text, reason)
+                with open(self.map_path, 'rb') as f:
+                    self.assertEqual(f.read(), text.encode('utf-8'))
+                with open(os.path.join(self.tmpdir, 'claims.jsonl'),
+                          'rb') as f:
+                    self.assertEqual(f.read(), self.pristine['claims.jsonl'])
+
+    def test_the_repair_the_error_names_works(self):
+        """Delete the damaged file, as the error says: the run is back to
+        'no map saved', and link runs again (registration order, with its
+        warning) where the damaged map was refused."""
+        self.damage_map('[]')
+        self.assert_refused('[]', self.DAMAGED[1][1])
+        os.remove(self.map_path)
+        linked = run_vcs('link', '--dir', self.tmpdir)
+        self.assertEqual(linked['display_map'], 'registration order')
+        with open(os.path.join(self.tmpdir, 'claims.jsonl')) as f:
+            claims = [json.loads(l) for l in f if l.strip()]
+        self.assertEqual(claims[0]['cited_source_ids'], ['src_first_reg'])
+
+    def test_help_lists_the_cause_under_exit_1(self):
+        # link's own --help and the main help name the map under exit 1
+        # (the text squashed, so argparse's wrapping cannot hide a phrase)
+        for argv in (['--help'], ['link', '--help']):
+            with self.subTest(argv=argv):
+                result = run_vcs_raw(*argv)
+                self.assertEqual(result.returncode, 0)
+                text = re.sub(r'\s+', ' ', result.stdout)
+                self.assertIn('display_numbers.json', text)
+                self.assertIn('not valid JSON', text)
+                self.assertIn('not a JSON object', text)
+
+
 class TestHelpListsExitCodes(unittest.TestCase):
     """--help lists the exit codes (E2-R10) and answers under -I too."""
 
@@ -1555,8 +1851,9 @@ class TestHelpListsExitCodes(unittest.TestCase):
 
     def test_verify_subcommand_help_lists_exit_codes(self):
         # The exit codes belong to verify (exit 1 is the strict failure),
-        # so verify's own --help carries the list; link and report own no
-        # nonzero exit besides argparse's 2 and stay bare.
+        # so verify's own --help carries the list; link's own carries the
+        # exit-1 causes it shares (a damaged store line, a damaged
+        # display-number map); report stays bare.
         result = subprocess.run(
             [sys.executable, SCRIPT, 'verify', '--help'],
             capture_output=True, text=True)

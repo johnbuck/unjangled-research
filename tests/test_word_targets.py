@@ -6,6 +6,10 @@ the enforced truth. It also pins that no live doc gives per-mode word
 targets (report-assembly.md once carried a 'Quick | 2,000-4,000' table,
 retired in ececdc1) and that SKILL.md keeps the two axes separate: the
 mode sets the research effort, the format sets the report's length.
+
+The source-floor wording pin (E1-R1): the three docs that said floors
+only warned (SKILL.md, quality-gates.md, citations.md) now state the
+failure and the --allow-below-floor escape.
 """
 import os
 import re
@@ -298,9 +302,51 @@ def test_skill_keeps_mode_and_format_axes_separate():
     )
 
 
+FLOOR_DOCS = [
+    ("SKILL.md", os.path.join(ROOT, "SKILL.md")),
+    ("reference/quality-gates.md",
+     os.path.join(ROOT, "reference", "quality-gates.md")),
+    ("references/citations.md", os.path.join(ROOT, "references",
+                                             "citations.md")),
+]
+# The pre-flip wording: floors warned and the run still passed.
+FLOOR_GONE_WORDING = (
+    "warns below the floor",
+    "words and source floors are warnings",
+    "source floors are warnings",
+    "source floors are warnings that still pass",
+)
+# Each doc's own statement that the floor now fails.
+FLOOR_FAILURE_WORDING = {
+    "SKILL.md": "fails below the floor",
+    "reference/quality-gates.md": "source floors are gates",
+    "references/citations.md": "fewer sources than the format's floor",
+}
+
+
+def test_source_floor_wording_flipped():
+    """Doc truth (E1-R1): the per-format source floor fails
+    validate_report (exit 1) unless --allow-below-floor records a
+    justification. The pre-flip docs said floors only warned; that
+    wording is gone, and every doc that stated it now states the
+    failure and the escape."""
+    for name, path in FLOOR_DOCS:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        for phrase in FLOOR_GONE_WORDING:
+            assert phrase not in text, f"{name} still says {phrase!r}"
+        assert FLOOR_FAILURE_WORDING[name] in text, (
+            f"{name} no longer states the source-floor failure"
+        )
+        assert "--allow-below-floor" in text, (
+            f"{name} does not document the below-floor escape"
+        )
+
+
 if __name__ == "__main__":
     test_sources_parse_and_cover_every_format()
     test_word_targets_agree_across_sources()
     test_no_doc_gives_per_mode_word_targets()
     test_skill_keeps_mode_and_format_axes_separate()
-    print("all 4 word-target tests ran and passed")
+    test_source_floor_wording_flipped()
+    print("all 5 word-target tests ran and passed")

@@ -17,6 +17,15 @@ template tokens and no emojis. The markdown side is read through the
 shared bibliography helper (bibliography.py) and links are compared in
 the converter's anchor form.
 
+The gate reads the markdown through the model builder's own two rules
+for an older report (E6-R2), so it agrees with the render: legacy
+'[E:…]' evidence markers are dropped from the markdown before it is
+checked (the builder drops them from the page, so they are not lost
+text), and a Sources line that is neither a numbered entry nor an https
+link entry is expected as the reader-facing text the builder produces.
+Both sides strip prose only: a marker an author quotes in code stays in
+the markdown, so the page must still show it.
+
     python3 verify_html.py --html report.html --md report.md
 
 Exit codes: 0 all checks passed; 1 verification errors (named on
@@ -45,7 +54,11 @@ from bibliography import (
     reader_facing_text,
     split_bibliography,
 )
-from build_render_model import _parse_bib_author_year
+from build_render_model import (
+    _parse_bib_author_year,
+    bib_note_text,
+    strip_evidence_markers,
+)
 
 # Same shape as md_to_html's link rule: no whitespace or pipe inside a
 # target, at most one level of balanced parentheses.
@@ -255,7 +268,11 @@ def verify(html_path, md_path):
     warnings = []
     try:
         html = Path(html_path).read_text(encoding="utf-8")
-        md = Path(md_path).read_text(encoding="utf-8")
+        # The builder drops legacy '[E:…]' markers from the report before it
+        # parses it (build_model), so they are dropped here too — before the
+        # text is split, keeping masked and raw lines aligned. A marker the
+        # page no longer shows is not lost text.
+        md = strip_evidence_markers(Path(md_path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
         return [f"failed to read files: {exc}"], []
 
@@ -491,7 +508,9 @@ def verify(html_path, md_path):
                     errors.append(
                         f"bibliography link entry lost its text: {_short(lm.group(1))}")
                 continue
-            note = re.sub(r"^#{1,6}\s+", "", s)
+            # the same reader-facing text the model builder gives this
+            # line (bib_note_text): the gate expects what the render shows
+            note = bib_note_text(s)
             if note not in bib_plain:
                 errors.append(f"bibliography note lost: {_short(note)}")
 

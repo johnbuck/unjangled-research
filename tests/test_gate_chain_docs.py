@@ -5,9 +5,10 @@ E3-R1/E3-R3, findings F5, F6, F11, F18).
 Part 1 (doc truth): reference/quality-gates.md holds the one canonical chain
 under the heading `## Phase 8 gate chain`; every command's script exists and
 every flag (and subcommand) appears in that script's real --help output; the
-chain's order is pinned by EXPECTED_CHAIN; the per-format table matches
-validate_report.FORMATS; the readability gate documents its real exit codes
-and the vendored textstat.
+chain's order is pinned by EXPECTED_CHAIN; the one-command runner's step
+list (scripts/run_gate_chain.py) is pinned to this section; the per-format
+table matches validate_report.FORMATS; the readability gate documents its
+real exit codes and the vendored textstat.
 
 Part 2 (chain execution, initiative Done when 3): the doc's own chain
 commands, placeholders filled in and run in the documented order on a
@@ -21,6 +22,20 @@ Offline: both network verifiers run in-process against a patched urlopen.
 Everything writes inside temp run dirs only. No pip dependencies.
 Entry 4's divergence test imports CHAIN_HEADING, DOC_PATH and ordered_gates()
 from this module.
+
+Part 1c/Part 2 theme (epic 7 story 1, E7-R1/E7-R2): the chain section
+defines <theme> beside <format> and steps 13 and 15 carry --theme <theme>;
+the one-command paragraph, the runner's docstring and --help, and SKILL.md's
+runner descriptions say the theme comes from intake.theme in the run
+manifest; every render and gate invocation in SKILL.md, html-generation.md,
+slide-decks.md and (epic 7 story 2) report-assembly.md carries --theme and
+each document says once where the theme comes from; Part 2 fills <theme>
+from the manifest and runs the documented chain on an ink run.
+
+Part 1d (epic 7 story 2, E7-R4/E7-R6): the chain section's rule paragraph
+names the schema's id shape for step 12 and the damaged display-number map,
+and steps 1, 3, 4, 5, 7 and 12 name the map cause, step 12's repair
+naming step 1.
 """
 
 import contextlib
@@ -51,6 +66,8 @@ CHAIN_HEADING = "## Phase 8 gate chain"
 # the structure gate before it would fail on "Uncited bibliography entries".
 # extract/link run twice: once on the draft (renumber-report needs them),
 # once on the renumbered report (claim text carries the [N] markers).
+# Steps 13 and 15 carry --theme <theme> (epic 7 story 1): the theme chosen
+# at intake, so a paper, slate or ink run renders and is gated in that theme.
 EXPECTED_CHAIN = [
     ("citation_manager.py", "assign-display-numbers", ("--dir",)),
     ("extract_claims.py", "extract", ("--report", "--dir")),
@@ -64,12 +81,18 @@ EXPECTED_CHAIN = [
     ("readability_check.py", None, ()),
     ("verify_citations.py", None, ("--report",)),
     ("verify_citations_v2.py", None, ("--dir",)),
-    ("render_report.py", None, ("--report", "--manifest", "--format", "--out")),
+    ("render_report.py", None, ("--report", "--manifest", "--format", "--theme", "--out")),
     ("verify_html.py", None, ("--html", "--md")),
-    ("check_theme.py", None, ()),
+    ("check_theme.py", None, ("--theme",)),
 ]
 
 _SUB_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
+
+def _flex(sentence: str):
+    """sentence as a regex that lets any whitespace run stand between its
+    words, so a doc sentence matches however it is line-wrapped."""
+    return re.compile(r"\s+".join(re.escape(w) for w in sentence.split()))
 
 
 def read_doc() -> str:
@@ -169,6 +192,57 @@ class TestChainSection(unittest.TestCase):
         self.assertIn("validate_report.py --report <run_dir>/report.md "
                       "--format <format> --manifest", commands)
 
+    def test_damaged_store_exit_is_documented(self):
+        """Epic 6 story 3's follow-through: the chain section states the
+        damaged-store exit once above the steps, and step 1 -- whose text
+        once said exit 1 comes only from the --cited-order guards --
+        names that cause. Every step whose command reads a store names
+        it too. Epic 7 story 2 (E7-R6 rule 4): the same paragraph states
+        the damaged display-number map -- a display_numbers.json that is
+        not valid JSON or is valid JSON but not an object, with the
+        repair naming step 1 -- and every step whose command reads the
+        map (1, 3, 4, 5, 7) names it; step 12's repair no longer sends
+        the agent to re-run steps 1-5 (step 1 refuses the same file).
+        Before that story the rule paragraph and the five steps were
+        silent on the map, and step 12 said "re-run steps 1-5"."""
+        sec = _squash(chain_section())
+        self.assertIn("A store line that is not valid JSON or not a JSON "
+                      "object", sec)
+        self.assertIn("naming the file and its 1-based line number", sec)
+        self.assertIn("A `display_numbers.json` that is not valid JSON or "
+                      "is valid JSON but not an object", sec)
+        self.assertIn("delete or fix the file, then run step 1", sec)
+        chunks = re.split(r"(?m)^(?=\d+\.\s)", chain_section())
+        steps = {int(re.match(r"(\d+)\.", c).group(1)): _squash(c)
+                 for c in chunks[1:]}
+        self.assertIn("Exit 1 only from a damaged store line", steps[1])
+        self.assertNotIn("Exit 1 only from the `--cited-order` guards", sec)
+        for n in (2, 3, 5, 6, 7):
+            self.assertIn("damaged", steps[n], f"step {n}")
+        self.assertIn("source row with no `source_id`", steps[5])
+        self.assertIn("damaged line", steps[12])
+        for n in (1, 3, 4, 5, 7):
+            self.assertIn("damaged display-number map", steps[n], f"step {n}")
+        self.assertIn("delete or fix the file, then run step 1", steps[12])
+        self.assertNotIn("re-run steps 1–5", steps[12])
+        self.assertNotIn("re-run steps 1-5", steps[12])
+
+    def test_unsafe_source_id_is_documented(self):
+        """Epic 7 story 2 (E7-R4 rule 5): the rule paragraph above the
+        steps names the id shape for step 12 -- the schema's pattern and
+        the reason (only such an id may name a snapshot file, so no id
+        becomes a path outside <run_dir>/snapshots/) -- and step 12's
+        exit sentence names the cause."""
+        sec = _squash(chain_section())
+        self.assertIn("a source row whose `source_id` is not a 16-hex id",
+                      sec)
+        self.assertIn("`^[0-9a-f]{16}$`", sec)
+        self.assertIn("outside `<run_dir>/snapshots/`", sec)
+        chunks = re.split(r"(?m)^(?=\d+\.\s)", chain_section())
+        steps = {int(re.match(r"(\d+)\.", c).group(1)): _squash(c)
+                 for c in chunks[1:]}
+        self.assertIn("whose `source_id` is not a 16-hex id", steps[12])
+
 
 class TestChainOrder(unittest.TestCase):
     """The order is what makes a provisional draft pass: numbering first,
@@ -206,6 +280,115 @@ class TestChainOrder(unittest.TestCase):
         self.assertEqual(self.keys[-3:], [("render_report.py", None),
                                           ("verify_html.py", None),
                                           ("check_theme.py", None)])
+
+
+class TestChainRunnerPinnedToDoc(unittest.TestCase):
+    """The one-command form (scripts/run_gate_chain.py) executes this
+    section's chain: its STEPS list is pinned to the doc's gates —
+    script, subcommand and flags in the doc's own order — so the
+    canonical order here is the order the runner runs, and neither can
+    drift from the other."""
+
+    def test_chain_section_names_the_one_command_form(self):
+        self.assertIn("run_gate_chain.py", chain_section())
+
+    def test_runner_steps_match_the_documented_chain(self):
+        got = [(s["script"], s["sub"],
+                tuple(a for a in s["args"] if a.startswith("-")))
+               for s in run_gate_chain.STEPS]
+        expected = [(g["script"], g["subcommand"], g["flags"])
+                    for g in ordered_gates()]
+        self.assertEqual(got, expected)
+
+    def test_runner_step_numbers_are_the_documented_ones(self):
+        self.assertEqual([s["n"] for s in run_gate_chain.STEPS],
+                         list(range(1, len(EXPECTED_CHAIN) + 1)))
+
+
+class TestThemeCarriedByTheChainDocs(unittest.TestCase):
+    """Epic 7 story 1 (E7-R1 rule 4): the chain section defines <theme>
+    beside <format> and its steps 13 and 15 carry --theme <theme>; its
+    one-command paragraph, the runner's module docstring and --help epilog,
+    and SKILL.md's two runner descriptions all say the theme comes from the
+    run manifest. Before this story every one of them was silent on the
+    theme, and the runner rendered and gated a paper, slate or ink run as
+    neutral."""
+
+    @staticmethod
+    def section_intro() -> str:
+        """The chain section's text before step 1."""
+        sec = chain_section()
+        return sec[:re.search(r"(?m)^1\.\s", sec).start()]
+
+    def test_chain_section_defines_theme_beside_format(self):
+        intro = self.section_intro()
+        self.assertIsNotNone(_flex("`<format>` is the format chosen at "
+                                  "intake").search(intro))
+        self.assertIsNotNone(_flex("`<theme>` is the theme chosen at intake "
+                                  "(`intake.theme` in the run manifest), "
+                                  "`neutral` when the run records none")
+                             .search(intro),
+                             "the chain section does not define <theme> "
+                             "beside <format>")
+
+    def test_steps_13_and_15_carry_the_theme(self):
+        self.assertEqual(EXPECTED_CHAIN[12],
+                         ("render_report.py", None,
+                          ("--report", "--manifest", "--format", "--theme",
+                           "--out")))
+        self.assertEqual(EXPECTED_CHAIN[14],
+                         ("check_theme.py", None, ("--theme",)))
+        commands = chain_commands()
+        self.assertEqual(commands[12],
+                         "python3 scripts/render_report.py --report "
+                         "<run_dir>/report.md --manifest "
+                         "<run_dir>/run_manifest.json --format <format> "
+                         "--theme <theme> --out <run_dir>/report.html")
+        self.assertEqual(commands[14],
+                         "python3 scripts/check_theme.py "
+                         "<run_dir>/report.html --theme <theme>")
+        # the runner hands steps 13 and 15 the same tokens
+        self.assertEqual([a for a in run_gate_chain.STEPS[12]["args"]],
+                         ["--report", "<run_dir>/report.md", "--manifest",
+                          "<run_dir>/run_manifest.json", "--format",
+                          "<format>", "--theme", "<theme>", "--out",
+                          "<run_dir>/report.html"])
+        self.assertEqual(run_gate_chain.STEPS[14]["args"],
+                         ["<run_dir>/report.html", "--theme", "<theme>"])
+
+    def test_one_command_paragraph_says_the_runner_takes_the_theme(self):
+        intro = self.section_intro()
+        self.assertIsNotNone(_flex(
+            "The runner takes `<theme>` from the run manifest "
+            "(`intake.theme`; `neutral` when the run records none) and "
+            "passes it to steps 13 and 15").search(intro),
+            "the one-command paragraph does not say where the runner "
+            "takes the theme from")
+
+    def test_runner_docstring_and_help_say_where_the_theme_comes_from(self):
+        for surface, text in (
+                ("module docstring", run_gate_chain.__doc__),
+                ("--help epilog", script_help("run_gate_chain.py", None))):
+            with self.subTest(surface=surface):
+                self.assertIn("intake.theme", text)
+                self.assertIn("neutral", text)
+                # the runner gains no --theme flag of its own: the
+                # manifest is the record of what the operator chose
+                self.assertIsNone(re.search(r"(?m)^\s*--theme\b", text),
+                                  "the runner offers a --theme flag")
+        self.assertIn("--theme", run_gate_chain.__doc__)
+
+    def test_skill_runner_descriptions_say_where_the_theme_comes_from(self):
+        with open(PHASE8_DOCS["SKILL.md"], encoding="utf-8") as f:
+            text = f.read()
+        bullet = next(line for line in text.splitlines() if line.startswith(
+            "- `python3 scripts/run_gate_chain.py"))
+        self.assertIn("intake.theme", bullet)
+        self.assertIn("--theme <theme>", bullet)
+        start = text.index("**Phase 8 gates:**")
+        paragraph = text[start:text.index("\n\n", start)]
+        self.assertIn("intake.theme", paragraph)
+        self.assertIn("--theme", paragraph)
 
 
 class TestFormatTable(unittest.TestCase):
@@ -345,6 +528,8 @@ DOC_PHRASES = {
         "@import loads an external resource",
     "external resource in url() ({…})": "external resource in url()",
     "text element inside motif svg": "text element inside motif svg",
+    "contrast {…} on {…} is {…}:1, below the {…}:1 minimum":
+        "contrast muted on fill is 4.35:1, below the 4.5:1 minimum",
 }
 
 # Messages that reach the output without an `errs.append` call: the motif
@@ -479,6 +664,7 @@ import check_theme  # noqa: E402
 import extract_claims  # noqa: E402
 import readability_check  # noqa: E402
 import render_report  # noqa: E402
+import run_gate_chain  # noqa: E402
 import validate_report  # noqa: E402
 import verify_citations  # noqa: E402
 import verify_citations_v2  # noqa: E402
@@ -527,15 +713,21 @@ class ChainRunCase(unittest.TestCase):
 
     FIXTURE = None        # report fixture file name
     REGISTRATION = ()     # source URLs in registration order
+    INTAKE = None         # outputs of an intake run (None: no intake object)
+    THEME = "neutral"     # the theme init-run records with INTAKE
 
     def setUp(self):
         self.run_dir = tempfile.mkdtemp(prefix="gate_chain_")
         self.addCleanup(shutil.rmtree, self.run_dir, ignore_errors=True)
         self.report = os.path.join(self.run_dir, "report.md")
         self.manifest = os.path.join(self.run_dir, "run_manifest.json")
-        c, _, e = run_gate(citation_manager, [
-            "citation_manager", "init-run", "--out-dir", self.run_dir,
-            "--query", "exit-ticket cadence", "--mode", "quick"])
+        init_argv = ["citation_manager", "init-run", "--out-dir", self.run_dir,
+                     "--query", "exit-ticket cadence", "--mode", "quick"]
+        if self.INTAKE is not None:
+            init_argv += ["--outputs", ",".join(self.INTAKE),
+                          "--format", FORMAT, "--theme", self.THEME,
+                          "--answered-by", "user"]
+        c, _, e = run_gate(citation_manager, init_argv)
         assert c == 0, e
         self.ids = {}
         for url in self.REGISTRATION:
@@ -560,10 +752,22 @@ class ChainRunCase(unittest.TestCase):
                 }) + "\n")
 
     def documented_argv(self, command: str) -> list[str]:
-        """A chain command from the doc, placeholders filled in."""
-        tokens = command.replace("<run_dir>", self.run_dir) \
-                        .replace("<format>", FORMAT).split()
+        """A chain command from the doc, placeholders filled in: <format>
+        as the chain's format and <theme> as the chain section defines it
+        -- the manifest's intake.theme, neutral when the run records none
+        (what an agent following the doc passes)."""
+        tokens = (command.replace("<run_dir>", self.run_dir)
+                  .replace("<format>", FORMAT)
+                  .replace("<theme>", self.manifest_theme())).split()
         return [os.path.splitext(os.path.basename(tokens[1]))[0]] + tokens[2:]
+
+    def manifest_theme(self) -> str:
+        """The doc's <theme>: intake.theme in the run manifest."""
+        with open(self.manifest, encoding="utf-8") as f:
+            manifest = json.load(f)
+        intake = manifest.get("intake")
+        theme = intake.get("theme") if isinstance(intake, dict) else None
+        return theme if isinstance(theme, str) and theme else "neutral"
 
     def run_chain(self):
         """Run the doc's chain commands, in the doc's order, with the network
@@ -656,6 +860,20 @@ class TestChainRunsOnFixture(ChainRunCase):
         self.assertIn("missing heading in HTML: Key Points", out)
         self.assertIn("verify_html: FAIL", out)
 
+    def test_theme_placeholder_fills_from_the_manifest(self):
+        """This fixture's manifest records no intake, so the doc's <theme>
+        is neutral on steps 13 and 15."""
+        with open(self.manifest, encoding="utf-8") as f:
+            self.assertNotIn("intake", json.load(f))
+        self.assertEqual(self.documented_argv(chain_commands()[12]),
+                         ["render_report", "--report", self.report,
+                          "--manifest", self.manifest, "--format", FORMAT,
+                          "--theme", "neutral", "--out",
+                          f"{self.run_dir}/report.html"])
+        self.assertEqual(self.documented_argv(chain_commands()[14]),
+                         ["check_theme", f"{self.run_dir}/report.html",
+                          "--theme", "neutral"])
+
 
 class TestChainOnProvisionalDraft(ChainRunCase):
     """The realistic Phase 8 input: four sources registered alpha, delta,
@@ -723,6 +941,35 @@ class TestChainOnProvisionalDraft(ChainRunCase):
         self.assertEqual(failed[1], "verify_citations_v2.py")
         self.assertEqual(failed[3], 1)
         self.assertIn("1 misses", failed[4])
+
+
+class TestChainRunsUnderInk(ChainRunCase):
+    """Epic 7 story 1 (E7-R1): the doc's own chain commands, <theme> filled
+    from an ink run's manifest as the chain section defines it, render the
+    report in ink and gate it as ink -- every gate passes. Before this
+    story the documented commands named no theme, and the ink run rendered
+    neutral's white."""
+
+    FIXTURE = "quick_brief_chain.md"
+    REGISTRATION = ("https://example.com/alpha", "https://example.com/beta",
+                    "https://example.com/gamma")
+    INTAKE = ("markdown", "html_report")
+    THEME = "ink"
+
+    def test_every_gate_passes_in_documented_order(self):
+        self.assert_chain_passes(self.run_chain())
+        with open(os.path.join(ROOT, "themes", "ink", "theme.json"),
+                  encoding="utf-8") as f:
+            ink_surface = json.load(f)["colors"]["surface"]
+        with open(os.path.join(self.run_dir, "report.html"),
+                  encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn(f"--rf-surface:{ink_surface}", html)
+        self.assertNotIn("--rf-surface:#FFFFFF", html)
+        # the theme gate ran as ink, on the page step 13 rendered
+        self.assertEqual(self.documented_argv(chain_commands()[14]),
+                         ["check_theme", f"{self.run_dir}/report.html",
+                          "--theme", "ink"])
 
 
 # ---------------------------------------------------------------------------
@@ -1036,6 +1283,118 @@ class TestDocDivergence(unittest.TestCase):
                     {"reference/html-generation.md": swapped}):
                 with self.assertRaises(AssertionError):
                     self.test_html_generation_steps_follow_chain_order()
+
+
+# ---------------------------------------------------------------------------
+# Part 1c (epic 7 story 1, E7-R2): every documented render and gate command
+# passes the intake theme. Before this story every render_report.py,
+# render_deck.py, render_pptx.py and check_theme.py invocation in SKILL.md,
+# reference/html-generation.md and reference/slide-decks.md ran without
+# --theme: the renderers default to neutral, so an agent following the
+# documents rendered a paper, slate or ink run in neutral. No renderer or
+# gate default changes here -- the commands pass --theme <theme> -- and each
+# document says once where the theme comes from. Epic 7 story 2 widens the
+# pin to reference/report-assembly.md, whose file-naming paragraph showed
+# three renderer calls with no --theme in a form the finder could not see
+# (the 7.1 review's finding).
+# ---------------------------------------------------------------------------
+
+THEME_DOCS = {
+    "SKILL.md": os.path.join(ROOT, "SKILL.md"),
+    "reference/html-generation.md": PHASE8_DOCS["reference/html-generation.md"],
+    "reference/slide-decks.md": os.path.join(ROOT, "reference",
+                                             "slide-decks.md"),
+    "reference/report-assembly.md": PHASE8_DOCS["reference/report-assembly.md"],
+}
+_RENDER_OR_GATE_RE = re.compile(
+    r"python3\s+scripts/(render_report|render_deck|render_pptx|check_theme)"
+    r"\.py([^\n`]*)")
+# Every render and gate invocation each document holds, pinned so a command
+# added to a document changes the count before it can be missed by the
+# finder: update the count and make the new command carry --theme.
+THEME_INVOCATIONS = {"SKILL.md": 8, "reference/html-generation.md": 6,
+                     "reference/slide-decks.md": 10,
+                     "reference/report-assembly.md": 3}
+# One exact sentence, shared by every document in THEME_DOCS (whitespace
+# runs may differ with line wrapping).
+INTAKE_THEME_SENTENCE = (
+    "The theme is the one chosen at intake, read from `intake.theme` in the "
+    "run manifest (`neutral` when the run records none), and the same value "
+    "goes to every renderer and to `check_theme.py`.")
+
+
+def theme_less_invocations(text: str) -> list:
+    """Every render or gate invocation in text that carries no --theme."""
+    return [m.group(0).strip()
+            for m in _RENDER_OR_GATE_RE.finditer(text)
+            if "--theme" not in _flags_of(m.group(2))]
+
+
+class TestRenderAndGateCommandsPassTheTheme(unittest.TestCase):
+    """E7-R2 rules 1 and 2: the deck and the .pptx steps carry the run's
+    theme too, everywhere an agent reads the commands."""
+
+    @staticmethod
+    def doc_text(name):
+        with open(THEME_DOCS[name], encoding="utf-8") as f:
+            return f.read()
+
+    def test_every_render_and_gate_invocation_carries_the_theme(self):
+        scripts_seen = set()
+        for name in THEME_DOCS:
+            text = self.doc_text(name)
+            found = _RENDER_OR_GATE_RE.findall(text)
+            scripts_seen.update(f"{script}.py" for script, _ in found)
+            with self.subTest(doc=name):
+                self.assertEqual(
+                    len(found), THEME_INVOCATIONS[name],
+                    "a render or gate command was added to or removed from "
+                    "the document; update THEME_INVOCATIONS so every command "
+                    "is seen by this test")
+                self.assertEqual(
+                    theme_less_invocations(text), [],
+                    "render and gate commands carry no --theme")
+        self.assertEqual(scripts_seen,
+                         {"render_report.py", "render_deck.py",
+                          "render_pptx.py", "check_theme.py"})
+
+    def test_the_finder_sees_a_theme_less_command(self):
+        """Sensitivity probe: a copy of html-generation.md with --theme
+        <theme> stripped from Step 2's render is caught by the finder."""
+        text = self.doc_text("reference/html-generation.md")
+        bare = ("python3 scripts/render_report.py --report [report.md] "
+                "--manifest [run_dir]/run_manifest.json --format [format] "
+                "--out [report.html]")
+        stripped = text.replace("--theme <theme> --out [report.html]",
+                                "--out [report.html]", 1)
+        self.assertNotEqual(stripped, text)
+        self.assertEqual(theme_less_invocations(stripped), [bare])
+        self.assertEqual(theme_less_invocations(text), [])
+
+    def test_each_document_says_where_the_theme_comes_from(self):
+        for name in THEME_DOCS:
+            text = self.doc_text(name)
+            with self.subTest(doc=name):
+                self.assertEqual(
+                    len(_flex(INTAKE_THEME_SENTENCE).findall(text)), 1,
+                    "the document must carry the intake-theme sentence "
+                    "exactly once")
+
+    def test_skill_carries_the_sentence_once_under_the_output_table(self):
+        skill = self.doc_text("SKILL.md")
+        at = _flex(INTAKE_THEME_SENTENCE).search(skill).start()
+        self.assertGreater(at, skill.index("| PDF |"),
+                           "the sentence sits above the output table")
+        self.assertLess(at, skill.index("## Step 0"),
+                        "the sentence sits below the Step 0 heading")
+
+    def test_every_theme_command_flag_exists_in_help(self):
+        """--theme is a real flag of each script the documents name it on
+        (the defaults stay neutral; nothing else changed)."""
+        for script in ("render_report.py", "render_deck.py",
+                       "render_pptx.py", "check_theme.py"):
+            with self.subTest(script=script):
+                self.assertIn("--theme", script_help(script, None))
 
 
 if __name__ == "__main__":

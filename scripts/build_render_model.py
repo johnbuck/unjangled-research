@@ -21,7 +21,12 @@ from pathlib import Path
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
-from bibliography import parse_entries, reader_facing_text, split_bibliography  # noqa: E402
+from bibliography import (  # noqa: E402
+    mask_code,
+    parse_entries,
+    reader_facing_text,
+    split_bibliography,
+)
 from md_to_html import convert_markdown_to_html, _convert_content_section  # noqa: E402
 from render_lib import load_json_or_exit  # noqa: E402
 from validate_report import FORMATS, DEFAULT_FORMAT  # noqa: E402
@@ -101,6 +106,43 @@ def strip_md(s):
     s = re.sub(r"\*(.+?)\*", r"\1", s)
     s = re.sub(r"`([^`]+)`", r"\1", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+# A legacy evidence marker ('[E:<hex>]', banned from prose by
+# references/citations.md) together with the whitespace before it. One
+# pattern for the whole report text (build_model, before it is parsed,
+# E6-R2) and for a caption's sentence (_clean_sentence).
+EVIDENCE_MARKER_RE = re.compile(r"\s*\[E:[^\]]*\]")
+
+
+def strip_evidence_markers(text):
+    """The report text without its legacy '[E:…]' evidence markers, each
+    taken with the whitespace before it, so '(test log [E:…] [E:…]).'
+    becomes '(test log).' — no double space, no orphaned bracket. '[N]'
+    citations, links and every authored word stay.
+
+    Prose only. The markers are found on bibliography.mask_code's view of
+    the text, where code spans and fenced blocks are blank, so a marker an
+    author quotes in code ('reports once carried `[E:...]` tags') is
+    authored text and stays — the code rule '[N]' citations already
+    follow. A text whose only markers are in code comes back as written."""
+    masked = mask_code(text)
+    if EVIDENCE_MARKER_RE.search(masked) is None:
+        return text
+    kept = []
+    last = 0
+    for m in EVIDENCE_MARKER_RE.finditer(masked):
+        # Where the marker's '[' sits. The match's leading whitespace was
+        # read off the masked view, where a blanked code character is a
+        # space too, so it is taken again from the text itself.
+        span = m.group(0)
+        start = m.start() + len(span) - len(span.lstrip())
+        while start > last and text[start - 1].isspace():
+            start -= 1
+        kept.append(text[last:start])
+        last = m.end()
+    kept.append(text[last:])
+    return "".join(kept)
 
 
 def sentences(text):
@@ -397,17 +439,158 @@ VERB_EDGE_WORDS = {
     "rose", "fell", "increased", "decreased", "dropped", "climbed",
 }
 # Value units that measure rather than count: the counted noun is not in
-# the value, so the caption prefers the words before the value.
+# the value, so the caption prefers the words before the value. A
+# duration is one ("19 months on median" names no thing counted; "47
+# islanding events" does), and so are points and degrees of change.
 MEASURE_UNITS = {
-    "percent", "percentage", "times", "thousand", "million", "billion",
-    "trillion",
+    "percent", "percentage", "points", "degrees", "times",
+    "thousand", "million", "billion", "trillion",
+    "second", "seconds", "minute", "minutes", "hour", "hours",
+    "day", "days", "week", "weeks", "month", "months",
+    "year", "years", "decade", "decades",
 }
 CAPTION_MIN_WORDS = 3
 CAPTION_MAX_WORDS = 8
-_EDGE_STOP_SET = CONNECTOR_WORDS | VERB_EDGE_WORDS
 _EDGE_STRIP_RE = re.compile(r"[,;:.!?…—–\"']")
 _CLAUSE_CLOSE_RE = re.compile(r"[,;:.!?…—–]$")
 _COORD_CONJ = ("and", "but", "nor")
+# Every coordinating conjunction ends a subject walk: "bundles ... or
+# comes with $5" is one clause, whatever joins its verb phrases.
+_COORD_ALL = _COORD_CONJ + ("or", "yet", "so")
+# Clause punctuation: a caption never holds it (E6-R1 rule 3). A comma or
+# dash that closes a clause still ends a span, as before.
+_CLAUSE_PUNCT_RE = re.compile(r"[,;:…—–!?]")
+_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S*")
+# A word that ends a sentence. The sentence splitter misses one closed by
+# bold markers ("...the schedule driver.** The median queue interval
+# reached 19 months"), so a walk back stops here too: a caption never
+# crosses a full stop into the sentence before its value.
+_FULL_STOP_RE = re.compile(r"\.[\"'”’)\]]*$")
+
+# E6-R1: a caption is a noun phrase that describes its own number, so a
+# recognised verb anywhere in it rejects it. No tagger exists here, so a
+# verb is a word from this lemma list in an inflected form. A lemma is
+# listed only when none of its forms is also a common noun or adjective
+# of report prose: the forms the 2026-12-01 review found missing (come,
+# draw, grow, sit, test, lead) are in, while find, read, write, hear,
+# teach, sell, miss, warn, know and analyse stay out ("finding",
+# "reading", "hearing", "teaching", "selling", "missing", "warning",
+# "known", "analyses"), as do support, study, project, report, launch
+# and connect. A listed word costs a caption, and dropping is the
+# acceptable failure.
+VERB_LEMMAS = {
+    "carry", "show", "explain", "run", "enroll", "examine", "include",
+    "comprise", "involve", "affect",
+    "come", "draw", "grow", "sit", "test", "lead",
+    "be", "have", "do", "get", "make", "give", "take", "keep", "stay",
+    "remain", "happen", "seem", "become", "begin", "provide", "add",
+    "tell", "say", "think", "see", "believe", "suggest",
+    "require", "allow", "achieve", "deliver", "generate", "receive",
+    "skip", "shrink", "stretch", "weigh", "avoid",
+    "undergo", "outpace", "outperform", "underperform", "understand",
+    "choose", "speak", "throw", "bring", "buy", "seek",
+    "send", "catch", "hold", "put", "let",
+}
+IRREGULAR_VERB_FORMS = {
+    "be": ("was", "were", "been", "being", "am", "is", "are"),
+    "have": ("had",), "do": ("did", "done", "doing"), "get": ("got", "gotten"),
+    "make": ("made",), "give": ("gave", "given"), "take": ("took", "taken"),
+    "keep": ("kept",), "tell": ("told",), "say": ("said",),
+    "think": ("thought",), "see": ("saw", "seen"),
+    "begin": ("began", "begun"), "become": ("became",), "come": ("came",),
+    "draw": ("drew", "drawn"), "grow": ("grew", "grown"), "sit": ("sat",),
+    "run": ("ran",), "lead": ("led",), "show": ("shown",),
+    "hold": ("held",), "understand": ("understood",),
+    "choose": ("chose", "chosen"), "speak": ("spoke", "spoken"),
+    "throw": ("threw", "thrown"),
+    "bring": ("brought",), "buy": ("bought",), "seek": ("sought",),
+    "send": ("sent",), "catch": ("caught",), "shrink": ("shrank", "shrunk"),
+}
+# Forms of lemmas kept out of the list because another form of theirs is
+# a noun ("call", "spend", "sell").
+_EXTRA_VERB_FORMS = VERB_EDGE_WORDS | {"called", "spent", "sold"}
+# A caption never opens on a quantity (E6-R1 rule 4).
+NUMBER_WORDS = {
+    "one", "two", "three", "four", "five", "six", "seven", "eight",
+    "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+    "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty",
+    "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
+    "thousand", "million", "billion", "trillion", "dozen", "half",
+    "quarter", "couple", "several", "many", "numerous", "multiple",
+}
+# Words directly before a value that modify its quantity ("more than
+# 2,000", "about 40"): skipped before the attachment word is read.
+QUANTITY_MODIFIERS = {
+    "more", "less", "fewer", "than", "over", "under", "about", "around",
+    "approximately", "roughly", "nearly", "almost", "some", "circa",
+    "close", "only", "just", "least",
+}
+# The word through which a value attaches to the noun phrase before it
+# ("support and contributions from more than 50 technology partners").
+PREPOSITION_WORDS = {
+    "of", "to", "with", "from", "in", "for", "by", "at", "on", "as",
+    "than", "versus", "vs", "v", "into", "onto", "upon", "about", "over",
+    "under", "between", "among", "across", "through", "during", "within",
+    "without", "per", "via", "including", "near", "toward", "towards",
+    "against", "along", "amid", "beside", "besides", "beyond", "despite",
+    "except", "off", "outside", "past", "regarding", "until", "unto",
+    "after", "before", "since",
+}
+# Words that open a clause inside a noun phrase walk.
+CLAUSE_WORDS = {
+    "that", "which", "who", "whom", "whose", "when", "where", "while",
+    "because", "although", "though", "if", "unless", "whereas",
+}
+# Skipped between a verb and its subject ("has grown", "now sits"), and
+# never kept at a caption edge: a trailing adverb is dropped.
+AUX_WORDS = {
+    "has", "have", "had", "is", "are", "was", "were", "be", "been",
+    "being", "am", "will", "would", "can", "could", "should", "may",
+    "might", "must", "do", "does", "did",
+}
+ADVERB_WORDS = {
+    "now", "currently", "still", "today", "again", "also", "typically",
+    "often", "usually", "sometimes", "rarely", "already", "even", "then",
+    "there", "here", "instead", "otherwise", "meanwhile", "recently",
+    "previously", "formerly", "originally", "initially", "finally",
+    "notably", "largely", "mostly", "partly", "partially", "overall",
+    "together", "alone", "well", "far", "always", "never", "not",
+}
+
+
+def _regular_verb_forms(lemma):
+    """The lemma with its -s, -ed and -ing forms, the consonant doubling
+    of "run" -> "running" and the y -> i of "carry" -> "carried" included."""
+    if lemma == "be":
+        return {"be"}
+    forms = {lemma}
+    if lemma.endswith(("s", "sh", "ch", "x", "z", "o")):
+        forms.add(lemma + "es")
+    elif re.search(r"[^aeiou]y$", lemma):
+        forms.add(lemma[:-1] + "ies")
+    else:
+        forms.add(lemma + "s")
+    if lemma.endswith("e"):
+        if lemma.endswith(("ee", "oe", "ye")):
+            forms.add(lemma + "ed")
+        else:
+            forms.add(lemma[:-1] + "d")
+        forms.add(lemma[:-1] + "ing")
+    else:
+        forms.add(lemma + "ed")
+        forms.add(lemma + "ing")
+        if re.search(r"[aeiou][bdgmnprst]$", lemma):
+            forms.add(lemma + lemma[-1] + "ed")
+            forms.add(lemma + lemma[-1] + "ing")
+    return forms
+
+
+VERB_FORMS = frozenset(
+    _EXTRA_VERB_FORMS
+    | {form for lemma in VERB_LEMMAS for form in _regular_verb_forms(lemma)}
+    | {form for forms in IRREGULAR_VERB_FORMS.values() for form in forms}
+)
+_EDGE_STOP_SET = CONNECTOR_WORDS | VERB_EDGE_WORDS | ADVERB_WORDS
 
 
 def _edge_word(tok):
@@ -430,19 +613,45 @@ def _balanced(s):
 
 
 def _clean_sentence(sent):
-    text = re.sub(r"\s*\[E:[^\]]*\]", "", strip_md(sent))
+    # strip_md runs first, as story 6.1 built it: a caption is plain text
+    # with no code formatting, so its marker strip reads the sentence as
+    # prose all through
+    text = strip_evidence_markers(strip_md(sent))
     return re.sub(r"\s*\[\d+\]", "", text).strip()
+
+
+def _is_verb(tok):
+    """A word from VERB_FORMS. A token with an internal hyphen is a
+    compound modifier ("browser-rendered", "pay-as-you-go"), never a
+    verb."""
+    if "-" in tok:
+        return False
+    return _edge_word(tok.strip("([{\"'“‘)}]\"”’")) in VERB_FORMS
+
+
+def _punct_bearing(tok):
+    """Clause punctuation anywhere in the token, a URL's own ':' excepted
+    ("(https://example.com/registry)" carries none)."""
+    return bool(_CLAUSE_PUNCT_RE.search(_URL_RE.sub("", tok)))
+
+
+def _unbalanced(tok):
+    return tok.count("(") != tok.count(")") or tok.count("[") != tok.count("]")
 
 
 def _after_span(words, cap):
     """Contiguous words after the value: stops before a stand-alone
-    punctuation token, a digit-bearing token (another value), or a
-    coordinating conjunction, and after a token that closes a clause."""
+    punctuation token, a digit-bearing token (another value), a
+    coordinating conjunction, a verb form, a token with an unbalanced
+    bracket or clause punctuation inside it ("(test"), and after a token
+    that closes a clause ("symptoms,")."""
     span = []
     for tok in words:
         if not _has_alnum(tok) or _numish(tok):
             break
-        if _edge_word(tok) in _COORD_CONJ:
+        if _edge_word(tok) in _COORD_CONJ or _is_verb(tok):
+            break
+        if _unbalanced(tok) or _punct_bearing(tok[:-1]):
             break
         span.append(tok)
         if _CLAUSE_CLOSE_RE.search(tok) or len(span) >= cap:
@@ -450,21 +659,100 @@ def _after_span(words, cap):
     return span
 
 
-def _before_span(words, cap):
-    """Contiguous words before the value, walking right to left: stops
-    before a stand-alone punctuation token or a digit-bearing token.
-    Clause punctuation may be crossed — the subject of the number often
-    sits in the clause before it ("Joplin leads on every signal:
-    48,000 stars")."""
+def _np_boundary(tok, cross):
+    """The left edge of a noun phrase: a verb form, a clause word, clause
+    punctuation, a word that ends a sentence, a stand-alone punctuation
+    token or a digit-bearing token.
+    `cross` names what the walk steps over instead: a preposition (a
+    subject carries its own prepositional phrases) or "and" (a governing
+    noun phrase may be coordinated: "support and contributions")."""
+    if (not _has_alnum(tok) or _numish(tok) or _punct_bearing(tok)
+            or _FULL_STOP_RE.search(tok)):
+        return True
+    w = _edge_word(tok)
+    if _is_verb(tok) or w in AUX_WORDS or w in CLAUSE_WORDS:
+        return True
+    if cross == "preposition":
+        return w in _COORD_ALL
+    if cross == "and":
+        return w in PREPOSITION_WORDS or (w in _COORD_ALL and w != "and")
+    return True
+
+
+def _walk_back(words, end, cross):
+    """The contiguous words before index `end`, back to the first noun
+    phrase boundary or the sentence start, at most CAPTION_MAX_WORDS once
+    the connectors at its left edge are trimmed. A walk the cap cuts
+    short is the tail of a longer noun phrase, not the noun phrase —
+    its head lies before the span ("...period for projects of this type
+    in the sample") — so nothing is returned for it."""
     span = []
-    for tok in reversed(words):
-        if not _has_alnum(tok) or _numish(tok):
+    i = end
+    capped = False
+    while i > 0:
+        tok = words[i - 1]
+        if _np_boundary(tok, cross):
+            break
+        if (len(span) >= CAPTION_MAX_WORDS
+                and _edge_word(tok) not in _EDGE_STOP_SET):
+            capped = True
             break
         span.append(tok)
-        if len(span) >= cap:
-            break
+        i -= 1
     span.reverse()
-    return span
+    return [] if capped else span
+
+
+def _subject(words, verb_at):
+    """The subject of the verb at index `verb_at`: auxiliaries and
+    adverbs between them are skipped ("has grown", "now sits"), then the
+    contiguous words back to a clause boundary. A coordinating
+    conjunction before the verb joins verb phrases ("bundles ... and
+    comes with $5"), so it ends the walk."""
+    i = verb_at
+    while i > 0 and _edge_word(words[i - 1]) in AUX_WORDS | ADVERB_WORDS:
+        i -= 1
+    return _walk_back(words, i, "preposition")
+
+
+def _own_noun_phrases(unit, after):
+    """The value's own noun phrase: its count noun plus the words after
+    it, the count noun's words counting toward the minimum. A measure
+    value takes instead what it is a measure of: the noun phrase after a
+    leading "of" ("96 percent of critical-load hours"). Any other
+    preposition opens an adverbial ("30 percent across its business
+    units"), which names nothing the value measures."""
+    if unit:
+        window = _after_span(after, CAPTION_MAX_WORDS - len(unit))
+        return [unit + window] if window else []
+    if after and _edge_word(after[0]) == "of":
+        window = _after_span(after[1:], CAPTION_MAX_WORDS)
+        return [window] if window else []
+    return []
+
+
+def _attached_noun_phrases(before):
+    """Candidates from before the value, in order: the noun phrase the
+    value attaches to through a preposition or a quantity modifier, then
+    the subject of a verb the value complements. Nothing when the word
+    directly before the value, quantity modifiers aside, is neither: no
+    attachment, no caption from before (E6-R1 rule 2)."""
+    i = len(before)
+    while i > 0 and _edge_word(before[i - 1]) in QUANTITY_MODIFIERS:
+        i -= 1
+    if i == 0:
+        return []
+    word = _edge_word(before[i - 1])
+    out = []
+    if word in PREPOSITION_WORDS:
+        np = _walk_back(before, i - 1, "and")
+        if np:
+            out.append(np)
+        elif i >= 2 and _is_verb(before[i - 2]):
+            out.append(_subject(before, i - 2))
+    if _is_verb(before[i - 1]):
+        out.append(_subject(before, i - 1))
+    return out
 
 
 def _edge_junk(tok):
@@ -495,12 +783,6 @@ def _trim_edges(span):
             changed = True
         if not changed:
             break
-    # "<subject> <linking verb> <rest>" is a clause, not a caption: drop
-    # the subject-verb head ("children reported odds" -> "odds").
-    if len(span) >= 2 and _edge_word(span[1]) in VERB_EDGE_WORDS:
-        span = span[2:]
-        while span and _edge_word(span[0]) in _EDGE_STOP_SET:
-            span.pop(0)
     return span
 
 
@@ -517,13 +799,43 @@ def _unit_words(value):
     return unit
 
 
+def _caption(span, text, value):
+    """A candidate span as a caption, or None. One contiguous 3-8-word
+    run of the sentence, never spliced across the value, never opening
+    or closing on a connector or an adverb; never a clause (clause
+    punctuation or a verb form anywhere) and never opening on a quantity
+    (E6-R1 rules 3 and 4)."""
+    span = _trim_edges(span)
+    if not CAPTION_MIN_WORDS <= len(span) <= CAPTION_MAX_WORDS:
+        return None
+    label = " ".join(span).strip(" \t,;:.!?…—–\"'")
+    words = label.split()
+    if not CAPTION_MIN_WORDS <= len(words) <= CAPTION_MAX_WORDS:
+        return None
+    if value in label or label not in text or not _balanced(label):
+        return None
+    if _edge_junk(words[0]) or _edge_junk(words[-1]):
+        return None
+    if _edge_word(words[0]) in _EDGE_STOP_SET:
+        return None
+    if _edge_word(words[-1]) in _EDGE_STOP_SET:
+        return None
+    if any(_punct_bearing(w) or _is_verb(w) for w in words):
+        return None
+    if _edge_word(words[0]) in NUMBER_WORDS:
+        return None
+    return label
+
+
 def _stat_label(sent, value):
-    """A caption for a key stat: one contiguous run of 3-8 words from
-    the source sentence, never spliced across the value. Prefer the
-    words after the value — led by the value's own count noun when it
-    has one — else the words before it; a caption never starts or ends
-    on a connector or linking verb. When no run qualifies, return None:
-    the caller drops the stat rather than show a fragment."""
+    """A caption for a key stat: a noun phrase that describes its own
+    number (E6-R1). A count value tries its own noun phrase first — the
+    count noun plus the words after it — and the noun phrase before it
+    second; a value with no count noun tries the noun phrase before it
+    first. The noun phrase before the value is the one the value attaches
+    to through a preposition, a quantity modifier or a verb it
+    complements. When no candidate survives, return None: the caller
+    drops the stat rather than show a fragment."""
     text = _clean_sentence(sent)
     idx = text.find(value)
     if idx < 0:
@@ -531,33 +843,13 @@ def _stat_label(sent, value):
     before = text[:idx].split()
     after = text[idx + len(value):].split()
     unit = _unit_words(value)
-    candidates = []
-    if unit:
-        window = _after_span(after, CAPTION_MAX_WORDS - len(unit))
-        if sum(1 for w in window if _has_alnum(w)) >= CAPTION_MIN_WORDS:
-            candidates.append(unit + window)
-        candidates.append(_after_span(after, CAPTION_MAX_WORDS))
-        candidates.append(_before_span(before, CAPTION_MAX_WORDS))
-    else:
-        candidates.append(_before_span(before, CAPTION_MAX_WORDS))
-        candidates.append(_after_span(after, CAPTION_MAX_WORDS))
+    own = _own_noun_phrases(unit, after)
+    attached = _attached_noun_phrases(before)
+    candidates = own + attached if unit else attached + own
     for cand in candidates:
-        span = _trim_edges(cand)
-        if not CAPTION_MIN_WORDS <= len(span) <= CAPTION_MAX_WORDS:
-            continue
-        label = " ".join(span).strip(" \t,;:.!?…—–\"'")
-        words = label.split()
-        if not CAPTION_MIN_WORDS <= len(words) <= CAPTION_MAX_WORDS:
-            continue
-        if value in label or label not in text or not _balanced(label):
-            continue
-        if _edge_junk(words[0]) or _edge_junk(words[-1]):
-            continue
-        if _edge_word(words[0]) in _EDGE_STOP_SET:
-            continue
-        if _edge_word(words[-1]) in _EDGE_STOP_SET:
-            continue
-        return label
+        label = _caption(cand, text, value)
+        if label:
+            return label
     return None
 
 
@@ -1202,6 +1494,25 @@ def _parse_bib_author_year(text):
 _BIB_LINK_RE = re.compile(r"^[-*]?\s*\[([^\]]+)\]\((https?://[^)]+)\)\s*$")
 # A thematic rule: structure, not authored words.
 _BIB_RULE_RE = re.compile(r"-{3,}|\*{3,}|_{3,}")
+# What a non-entry Sources line wears before its words: heading hashes
+# ('### Primary sources') and a list marker ('- [this run's test
+# log](file:///…)'), both dropped before the plain-text rule reads it.
+_BIB_NOTE_HEADING_RE = re.compile(r"^#{1,6}\s+")
+_BIB_NOTE_LIST_RE = re.compile(r"^(?:[-*+]|\d+\.)\s+")
+
+
+def bib_note_text(line):
+    """The reader-facing text of a Sources line that is neither a numbered
+    entry nor an https link entry: the heading hashes and any list marker
+    dropped, then strip_md — a markdown link reduced to 'text (URL)', bold
+    and italic markers removed — the same reduction md_to_html's converter
+    applies to a non-https prose link. So '- [this run's test log]
+    (file:///…)' is the unnumbered note "this run's test log (file:///…)":
+    no raw '](' on the page and no anchor to a local file (E6-R2). A plain
+    note ('All URLs verified March 2026.') is its own text as written. A
+    line the rule empties keeps the text it had."""
+    text = _BIB_NOTE_HEADING_RE.sub("", line)
+    return strip_md(_BIB_NOTE_LIST_RE.sub("", text)) or text
 
 
 def build_bibliography(bib_body):
@@ -1215,11 +1526,12 @@ def build_bibliography(bib_body):
     'in press', '2025, March' — or null), read by
     ``_parse_bib_author_year`` and never guessed; link rows carry both as
     null. Notes: every other authored line (a 'verified on' line, a
-    '### Primary sources' label), kept unnumbered as
-    ``{"text", "after"}`` where ``after`` counts the sources rows before
-    it, so the renderer can place it in order. A note never takes a number:
-    numbering one would shift or shadow the [N] that body citations point
-    at. Only blank lines and thematic rules are dropped."""
+    '### Primary sources' label, a '- [title](file:///…)' link line), kept
+    unnumbered as ``{"text", "after"}`` where ``text`` is the line as a
+    reader sees it (``bib_note_text``) and ``after`` counts the sources rows
+    before it, so the renderer can place it in order. A note never takes a
+    number: numbering one would shift or shadow the [N] that body citations
+    point at. Only blank lines and thematic rules are dropped."""
     next_auto = max((n for n, _ in parse_entries(bib_body)), default=0) + 1
     sources = []
     notes = []
@@ -1248,7 +1560,7 @@ def build_bibliography(bib_body):
             })
             next_auto += 1
             continue
-        notes.append({"text": re.sub(r"^#{1,6}\s+", "", s), "after": len(sources)})
+        notes.append({"text": bib_note_text(s), "after": len(sources)})
     return sources, notes
 
 
@@ -1258,6 +1570,11 @@ def build_sources(bib_body):
 
 
 def build_model(report_text, manifest=None, fmt=None):
+    # E6-R2: legacy '[E:…]' evidence markers leave the text here, before it
+    # is parsed, so everything downstream of the model is clean at once —
+    # the section HTML, the summary, findings, captions, and every renderer
+    # that reads the model (report and deck).
+    report_text = strip_evidence_markers(report_text)
     parsed = parse_report(report_text)
     title, subtitle, date, title_note = parse_preamble(parsed["preamble"])
     if fmt is None and isinstance(manifest, dict):

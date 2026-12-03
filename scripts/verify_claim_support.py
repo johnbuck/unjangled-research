@@ -15,6 +15,18 @@ CLI subcommands:
 Version 1 is deterministic and cheap: entity, number, date, and
 lexical-overlap checks over stored evidence. No LLM calls.
 
+Every subcommand reads the run's stores (claims.jsonl, evidence.jsonl,
+sources.jsonl) through the shared guarded reader (epic 6 story 3,
+E6-R3): a store line that is not valid JSON or not a JSON object is one
+{"error": ...} line on stderr naming the file and its line number, exit
+1, with nothing written -- never a traceback. link reads the run's
+display_numbers.json the same way: a map that is not valid JSON, cannot
+be read, or is valid JSON but not an object is one {"error": ...} line
+on stderr naming the file and the repair (delete or fix the file, then
+run citation_manager.py assign-display-numbers to write a fresh map),
+exit 1, nothing written. A missing map is still "no map saved" (link
+warns and falls back to registration order).
+
 Only factual claims hard-fail on unsupported status.
 Synthesis/recommendation need traceability but softer thresholds.
 
@@ -38,21 +50,23 @@ import re
 import sys
 from collections import Counter
 
+# The store read is the shared guarded one (epic 6 story 3, E6-R3): a
+# line that is not valid JSON or not a JSON object is one JSON error
+# line naming the file and its line, exit 1, instead of a traceback.
+# Imported after the scripts dir is guaranteed on sys.path, the same
+# insert pattern verify_citations_v2.py uses so -I runs keep working.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from jsonl_helpers import (DisplayMapError, fail_json,  # noqa: E402
+                           read_display_map, read_jsonl_guarded)
 
-# ---------------------------------------------------------------------------
-# JSONL helpers
-# ---------------------------------------------------------------------------
-
-def read_jsonl(path: str) -> list[dict]:
-    rows = []
-    if not os.path.exists(path):
-        return rows
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
-    return rows
+# The one repair every display-map reader names (citation_manager.py's
+# three map commands say the same): step 1 refuses the same file, so a
+# fresh map is the repair.
+DISPLAY_MAP_REPAIR = ('delete or fix the file, then run '
+                      '"citation_manager.py assign-display-numbers --dir '
+                      '<run>" to write a fresh map')
 
 
 def write_jsonl(path: str, rows: list[dict]) -> None:
@@ -67,13 +81,19 @@ def load_display_map(run_dir: str) -> "dict[int, str] | None":
     The map is display_numbers.json in the run dir, written by
     citation_manager.py assign-display-numbers (provisional
     registration-order map or cited-order map) and renumber-report.
-    Returns None when no map has been saved.
+    Returns None when no map has been saved. A map that cannot be read
+    as one -- not valid JSON, unreadable, or valid JSON but not an
+    object -- is one {"error": ...} line on stderr and exit 1 before
+    anything is written: the numbers cannot be resolved, and a report's
+    [N] markers may already use the damaged map's numbers.
     """
     path = os.path.join(run_dir, 'display_numbers.json')
-    if not os.path.exists(path):
+    try:
+        sid_to_num = read_display_map(path)
+    except DisplayMapError as exc:
+        fail_json(f'{path} {exc.reason}; {DISPLAY_MAP_REPAIR}')  # exits 1
+    if sid_to_num is None:
         return None
-    with open(path) as f:
-        sid_to_num = json.load(f)
     num_to_sid = {}
     for sid, num in sid_to_num.items():
         try:
@@ -214,14 +234,17 @@ def compute_support_score(claim_text: str, evidence_quotes: list[str]) -> tuple[
 def cmd_link(args: argparse.Namespace) -> None:
     """Link claims to their evidence: resolve citation numbers to source IDs
     through the run's display-number map, then find best-matching evidence
-    rows by token overlap."""
+    rows by token overlap. A saved map that cannot be read -- not valid
+    JSON, unreadable, or valid JSON but not an object -- is one
+    {"error": ...} line on stderr and exit 1 before anything is written
+    (its repair names assign-display-numbers)."""
     claims_path = os.path.join(args.dir, 'claims.jsonl')
     sources_path = os.path.join(args.dir, 'sources.jsonl')
     evidence_path = os.path.join(args.dir, 'evidence.jsonl')
 
-    claims = read_jsonl(claims_path)
-    sources = read_jsonl(sources_path)
-    evidence = read_jsonl(evidence_path)
+    claims = read_jsonl_guarded(claims_path, 'link')
+    sources = read_jsonl_guarded(sources_path, 'link')
+    evidence = read_jsonl_guarded(evidence_path, 'link')
 
     # Resolve [N] through the run's actual display-number map, not
     # registration order (E1-R8/F13). Fall back to registration order —
@@ -355,9 +378,9 @@ def cmd_verify(args: argparse.Namespace) -> None:
     evidence_path = os.path.join(args.dir, 'evidence.jsonl')
     sources_path = os.path.join(args.dir, 'sources.jsonl')
 
-    claims = read_jsonl(claims_path)
-    evidence = read_jsonl(evidence_path)
-    sources = read_jsonl(sources_path)
+    claims = read_jsonl_guarded(claims_path, 'verify')
+    evidence = read_jsonl_guarded(evidence_path, 'verify')
+    sources = read_jsonl_guarded(sources_path, 'verify')
 
     # Build evidence index by source_id
     ev_by_source: dict[str, list[str]] = {}
@@ -475,7 +498,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
 def cmd_report(args: argparse.Namespace) -> None:
     """Generate a human-readable report over the latest extraction."""
     claims_path = os.path.join(args.dir, 'claims.jsonl')
-    claims = read_jsonl(claims_path)
+    claims = read_jsonl_guarded(claims_path, 'report')
 
     # The same rows verify scores (latest_extraction_rows): claims from
     # earlier extractions whose sentences the report no longer contains
@@ -525,7 +548,25 @@ Exit codes:
      every factual claim is supported)
   1  verify --strict failed: at least one factual claim unsupported;
      each is named on stderr with its section, the first 100 characters
-     of its sentence and the reason — cite it, evidence it, or soften it
+     of its sentence and the reason — cite it, evidence it, or soften it.
+     Any subcommand also exits 1 when a store line is not valid JSON or
+     not a JSON object: one {"error": ...} line on stderr names the file
+     and its line number, and nothing is written. link also exits 1 when
+     display_numbers.json is not valid JSON, cannot be read or is not a
+     JSON object: one {"error": ...} line names the file and the repair,
+     and nothing is written
+  2  command-line usage error (argparse convention)
+"""
+    link_epilog = """\
+Exit codes:
+  0  claims linked (citation numbers that resolve to no source are
+      listed in the JSON as unresolved_citation_numbers)
+  1  a store line that is not valid JSON or not a JSON object (one
+      {"error": ...} line on stderr names the file and its line number),
+      or a display_numbers.json that is not valid JSON, cannot be read
+      or is not a JSON object (one {"error": ...} line names the file
+      and the repair: delete or fix it, then run citation_manager.py
+      assign-display-numbers to write a fresh map); nothing is written
   2  command-line usage error (argparse convention)
 """
     parser = argparse.ArgumentParser(
@@ -548,7 +589,10 @@ Exit codes:
     p_ver.add_argument('--strict', action='store_true', help='Exit 1 if any factual claim unsupported')
 
     # link
-    p_link = sub.add_parser('link', help='Resolve citation numbers and link claims to evidence')
+    p_link = sub.add_parser(
+        'link', help='Resolve citation numbers and link claims to evidence',
+        epilog=link_epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     p_link.add_argument('--dir', required=True, help='Run directory')
 
     # report

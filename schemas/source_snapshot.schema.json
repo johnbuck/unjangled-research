@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SourceSnapshot",
+  "description": "One row of a run's snapshots.jsonl ledger: the saved copy of a cited source's page text. Written by verify_citations_v2.py (and backfill_snapshots.py through the same write path) for each reachable cited source it fetches; the ledger is append-only like the other run stores. Unreachable and non-http sources record no row.",
+  "type": "object",
+  "required": ["source_id", "url", "fetched_at", "status", "content_sha256", "file"],
+  "properties": {
+    "source_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "References a source in sources.jsonl"
+    },
+    "url": {
+      "type": "string",
+      "description": "The URL fetched for this snapshot (the source's raw_url)"
+    },
+    "fetched_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 timestamp when the page was fetched"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["ok"],
+      "description": "The fetch outcome; every ledger row is a successful fetch — unreachable and non-http sources record no row"
+    },
+    "content_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "sha256 of the snapshot file's UTF-8 text, hex"
+    },
+    "file": {
+      "type": "string",
+      "pattern": "^snapshots/[0-9a-f]{16}\\.txt$",
+      "description": "Path of the saved page text relative to the run dir"
+    }
+  },
+  "additionalProperties": false
+}

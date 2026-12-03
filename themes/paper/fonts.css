@@ -1,0 +1,8 @@
+/* Paper theme - fonts.css
+   Paper sets its type from a system serif stack (fonts.family plus
+   fonts.fallback in theme.json: Georgia, Iowan Old Style, Palatino, Times New
+   Roman, Liberation Serif, DejaVu Serif, then the generic serif family). No
+   font file is embedded and nothing is fetched: the file exists so the
+   contract's fonts.css slot resolves inside the theme folder and loads no
+   external resource. Embedded font rules belong here only together with the
+   font's licence text in this folder. */

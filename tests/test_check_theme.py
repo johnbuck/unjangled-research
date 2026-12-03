@@ -27,7 +27,20 @@ off-palette srgbClr warns only. A pptx_lib deck with a file:// hyperlink
 run, a render_pptx.py --model render of a hand-edited model whose sources
 carry javascript:, file:// and UNC urls, a hyperlink target with a control
 character, and an uppercase HTTPS:// target (allowed, scheme is
-case-insensitive) round out the hyperlink rules (E2-R6)."""
+case-insensitive) round out the hyperlink rules (E2-R6).
+
+Shipped light themes (E4-R1): paper and slate clear the gate at 0 errors
+and 0 warnings on the demo page and deck and on report, deck and pptx
+renders of the fidelity and valid-report fixtures, and their report renders
+keep every authored line (verify_html PASS).
+
+Mode-aware QA (E4-R2): surface polarity follows the theme's qa.mode (a
+dark surface WARNs under a light theme, a near-white one under the dark
+ink theme, each left alone in the matching mode, exit 0 either way); a
+theme whose text tokens sit below the contrast minimum errors with the
+token pair, the measured ratio and the floor named, once per run however
+many files; the thresholds are printed by --help; and neutral, paper,
+slate and ink all render clean."""
 import json
 import os
 import subprocess
@@ -486,6 +499,129 @@ def test_pptx_renderer_outputs_pass():
                 assert "ERROR" not in r.stdout, (path, r.stdout)
 
 
+SHIPPED = ("neutral", "paper", "slate", "ink")
+VERIFY_HTML = os.path.join(SCRIPTS, "verify_html.py")
+
+
+def verify(html_path, md_path):
+    cmd = [sys.executable, VERIFY_HTML, "--html", html_path, "--md", md_path]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def test_shipped_themes_render_clean():
+    """E4-R1 and E4-R2: each shipped theme, light and dark, clears the gate
+    on every renderer's output at 0 errors and 0 warnings — no off-palette
+    colour, no undeclared family, no surface of the wrong polarity for its
+    mode, no contrast failure, no external reference — on the demo page and
+    deck and on report, deck and pptx renders of the fidelity and
+    valid-report fixtures; each report render keeps every authored line
+    (verify_html PASS). The real Oct 11 run is checked the same way by hand
+    at story time (its folder is gitignored), so this is the in-tree twin."""
+    fixtures = (("fidelity", FIDELITY_MD),
+                ("valid", os.path.join(HERE, "fixtures", "valid_report.md")))
+    for theme in SHIPPED:
+        with tempfile.TemporaryDirectory(prefix="rf-qa-shipped-") as d:
+            render_demo(d, theme)
+            outputs = demo_files(d)
+            for label, path in fixtures:
+                with open(path, encoding="utf-8") as f:
+                    model = build_model(f.read())
+                report = os.path.join(d, f"{label}-report.html")
+                with open(report, "w", encoding="utf-8") as f:
+                    f.write(render_report(model, theme=theme))
+                v = verify(report, path)
+                assert v.returncode == 0 and "verify_html: PASS" in v.stdout, (
+                    theme, label, v.stdout + v.stderr)
+                deck = os.path.join(d, f"{label}-deck.html")
+                with open(deck, "w", encoding="utf-8") as f:
+                    f.write(render_deck(model, theme=theme))
+                pptx = os.path.join(d, f"{label}-deck.pptx")
+                render_pptx(model, pptx, theme=theme)
+                outputs += [report, deck, pptx]
+            r = check(outputs, theme=theme)
+            assert r.returncode == 0, (theme, r.stdout + r.stderr)
+            assert "ERROR" not in r.stdout, (theme, r.stdout)
+            assert "WARN" not in r.stdout, (theme, r.stdout)
+            assert (f"theme qa [{theme}]: {len(outputs)} file(s), "
+                    "0 error(s), 0 warning(s)") in r.stdout, r.stdout
+
+
+def test_polarity_warns_by_mode():
+    """E4-R2: surface polarity follows the theme's declared qa.mode. A dark
+    surface WARNs under a light theme and a near-white one under the dark
+    theme; the same surfaces are left alone in the matching mode; the gate
+    exits 0 either way — the old blanket rule's severity is kept."""
+    dark = os.path.join(QA, "warn-misc.html")
+    pale = os.path.join(QA, "near-white.html")
+    r = check([dark])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "WARN" in r.stdout and "dark surface #111111 on 'body'" in r.stdout, r.stdout
+    assert "near-white surface" not in r.stdout, r.stdout
+    r = check([pale], theme="ink")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "WARN" in r.stdout and "near-white surface #F8FAFC on 'body'" in r.stdout, r.stdout
+    assert "dark surface" not in r.stdout, r.stdout
+    # the same surfaces in the matching mode are no polarity finding
+    r = check([pale])
+    assert r.returncode == 0 and "surface" not in r.stdout, r.stdout
+    r = check([dark], theme="ink")
+    assert r.returncode == 0 and "surface" not in r.stdout, r.stdout
+
+
+def test_low_contrast_theme_errors_naming_pair():
+    """E4-R2: a theme whose text tokens sit below the contrast minimum
+    errors with the token pair, the measured ratio and the floor named —
+    once per run however many files are checked — and the shipped themes
+    report none. Readability is an ERROR; the threshold is not lowered."""
+    import check_theme as gate
+    theme = load_theme("neutral")
+    assert gate.theme_contrast_errors(theme) == []
+    theme["colors"]["muted"] = "#BBBBBB"
+    errs = gate.theme_contrast_errors(theme)
+    assert len(errs) == 4, errs
+    for bg in ("surface", "fill", "accent_tints[0]", "secondary_tints[0]"):
+        assert any(e.startswith(f"contrast muted on {bg} is ") for e in errs), (bg, errs)
+    assert "contrast muted on surface is 1.92:1, below the 4.5:1 minimum" in errs, errs
+    theme["colors"]["muted"] = "#6E6E6E"
+    theme["colors"]["body"] = "#B0B0B0"
+    errs = gate.theme_contrast_errors(theme)
+    assert errs and all("body on" in e and "below the 7:1 minimum" in e for e in errs), errs
+    for name in SHIPPED:
+        assert gate.theme_contrast_errors(load_theme(name)) == [], name
+
+    # through the CLI on a theme folder: exit 1, the pair named once for two files
+    with tempfile.TemporaryDirectory(prefix="rf-qa-contrast-") as d:
+        spec = {k: v for k, v in load_theme("neutral").items() if k != "_dir"}
+        spec["colors"]["muted"] = "#BBBBBB"
+        spec["fonts"].pop("css")
+        folder = os.path.join(d, "low")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "theme.json"), "w", encoding="utf-8") as f:
+            json.dump(spec, f)
+        pages = []
+        for i in range(2):
+            out = os.path.join(d, f"page{i}.html")
+            with open(out, "w", encoding="utf-8") as f:
+                f.write("<!DOCTYPE html><html><body><main><p>x</p></main></body></html>")
+            pages.append(out)
+        r = check(pages, theme=folder)
+        assert r.returncode == 1, r.stdout
+        line = ("ERROR: theme 'neutral': contrast muted on surface is 1.92:1, "
+                "below the 4.5:1 minimum")
+        assert r.stdout.count(line) == 1, r.stdout
+        assert "checked theme 'neutral': 4 error(s), 0 warning(s)" in r.stdout, r.stdout
+        assert "2 file(s), 4 error(s), 0 warning(s)" in r.stdout, r.stdout
+
+
+def test_help_documents_thresholds():
+    """The contrast minimum and both polarity thresholds are printed by the
+    gate's own help (E4-R2: the threshold is documented there)."""
+    r = subprocess.run([sys.executable, CHECK, "--help"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    for needle in (">= 7:1", ">= 4.5:1", "luminance < 0.2", "> 0.8", "qa.mode"):
+        assert needle in r.stdout, (needle, r.stdout)
+
+
 def test_pptx_forbidden_color_fails():
     with pptx_workspace() as d:
         p = build_clean_deck(load_theme(FORBIDDEN_THEME), os.path.join(d, "forbidden.pptx"),
@@ -624,6 +760,10 @@ if __name__ == "__main__":
     test_pptx_hyperlink_control_character_fails()
     test_pptx_model_non_http_sources_fail()
     test_pptx_renderer_outputs_pass()
+    test_shipped_themes_render_clean()
+    test_polarity_warns_by_mode()
+    test_low_contrast_theme_errors_naming_pair()
+    test_help_documents_thresholds()
     test_pptx_forbidden_color_fails()
     test_pptx_external_image_relationship_fails()
     test_pptx_off_theme_font_fails()
@@ -631,4 +771,4 @@ if __name__ == "__main__":
     test_pptx_broken_package_fails()
     test_pptx_corrupt_member_fails()
     test_pptx_offpalette_color_warns_only()
-    print("all 32 check_theme tests ran and passed")
+    print("all 36 check_theme tests ran and passed")

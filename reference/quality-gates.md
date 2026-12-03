@@ -34,7 +34,7 @@ Pass the format chosen via `references/format-selection.md`
 (`quick-brief` / `comparison` / `research-summary` / `comprehensive-report` / `discovery-catalog`;
 omitting `--format` assumes comprehensive-report).
 
-**Per-format targets (sections are gates; words and source floors are warnings):**
+**Per-format targets (sections and source floors are gates; word targets are warnings):**
 
 | Format | Required sections | Word target | Source floor |
 |---|---|---|---|
@@ -47,6 +47,21 @@ omitting `--format` assumes comprehensive-report).
 With `--manifest`, a manifest listing `contested_facets` also gates: the
 report's Perspectives/Debate section must cover every listed facet
 (`### Facet N: ...` or a subsection named after the facet).
+
+The source floor gates: a bibliography below the format's floor fails
+(exit 1) with the count, the format and the floor named. The one
+escape is `--allow-below-floor "<reason>"` — the run passes with a WARN
+naming the same numbers and the reason, and with `--manifest` the
+reason is recorded in `qa_notes` in `run_manifest.json` as
+`below floor justified: <reason>` (set when `qa_notes` is null, else
+appended after `; `). The first reason recorded stands: a re-run with a
+different reason writes nothing, and its WARN says so. Without
+`--manifest` the WARN notes the reason is unrecorded. An empty reason is
+a usage error (exit 2).
+
+```bash
+python3 scripts/validate_report.py --report [path] --format [format] --manifest [run_dir]/run_manifest.json --allow-below-floor "reason"
+```
 
 **Automated checks:** summary bounds (per format), required sections (per
 format), citations formatted [1], [2], [3], bibliography matches citations
@@ -126,6 +141,13 @@ characters are ERRORs; off-palette colors WARN — same exit rules as HTML.
   theme '…'`)
 - Text placed inside the motif's keep-out (`… overlaps the cover text
   keep-out`; `text element inside motif svg`)
+- A text/background pair of the theme's own colour tokens below its WCAG
+  contrast floor (`contrast muted on fill is 4.35:1, below the 4.5:1
+  minimum`): 7:1 (AAA) for `ink` and `body` text on `surface`, `fill` and
+  both tint-1 grounds, 4.5:1 (AA) for `muted` text, links (`accent`), the
+  eyebrow inks and button text (`surface` on `accent`) on the grounds they
+  sit on. A property of the theme rather than of one file, so it is
+  reported once per run as `ERROR: theme '<name>': …`; fix the theme
 
 On `.pptx` packages the gate also errors on forbidden colors as `srgbClr`
 values, empty slides (`slide … has no text`), external relationships that
@@ -148,7 +170,11 @@ be loaded).
 
 **WARN — resolve or justify (does not fail the gate):**
 - A color outside the theme palette plus `qa.allowed_colors`
-- A dark surface when `qa.forbid_dark_surfaces` is set
+- A body/slide/section/cover background of the wrong polarity for the
+  theme's `qa.mode` (`light` or `dark`, declared in `theme.json`): a dark
+  surface (relative luminance < 0.2) under a light theme (`dark surface …
+  on '…'`), a near-white one (> 0.8) under a dark theme (`near-white
+  surface … on '…'`)
 
 Exit 0 = no ERRORs (WARNs allowed); exit 1 = at least one ERROR; exit 2 =
 the theme could not be loaded. Fix ERRORs in the report or the theme and
@@ -162,9 +188,11 @@ the anchor other documents link in place of giving an order of their own.
 `<run_dir>` is the run folder holding `run_manifest.json`,
 `sources.jsonl`, `evidence.jsonl`, `claims.jsonl` and `report.md`; `<format>`
 is the format chosen at intake (Step 0, `reference/intake.md`) from the list
-in `references/format-selection.md`. Steps 13-15 run only when the HTML
-report was chosen at intake (`intake.outputs` in the run manifest); a
-markdown-only run ends the chain at step 12 and delivers `report.md`.
+in `references/format-selection.md`; `<theme>` is the theme chosen at intake
+(`intake.theme` in the run manifest), `neutral` when the run records none.
+Steps 13-15 run only when the HTML report was chosen at intake
+(`intake.outputs` in the run manifest); a markdown-only run ends the chain at
+step 12 and delivers `report.md`.
 
 The chain starts from the assembled draft as written: citations carry the
 provisional display numbers (registration order), and its bibliography may
@@ -176,6 +204,48 @@ entries" and numbering gaps that only renumbering can repair. The
 claim-support block (steps 6–8) then re-reads the renumbered report, and the
 gates (steps 9–15) judge the final report and its render.
 
+The one-command form of this chain is the runner:
+
+```bash
+python3 scripts/run_gate_chain.py --dir <run_dir> [--format <format>] [--allow-below-floor "<reason>"]
+```
+
+It executes the steps below in this order as one failing unit — steps 13-15
+only when `intake.outputs` includes `html_report`, a markdown-only run ends
+at step 12 — mapping every gate's documented exit codes, applying step 11's
+exit-4 note and `qa_notes` rules itself, and forwarding
+`--allow-below-floor "<reason>"` to step 9's gate verbatim. The runner takes
+`<theme>` from the run manifest (`intake.theme`; `neutral` when the run
+records none) and passes it to steps 13 and 15, and takes `<format>` from
+the manifest unless `--format` is passed. A manifest whose `intake.theme`
+holds a control character (a newline, a tab, an escape sequence) is refused
+before step 1 with one `ERROR:` line and exit 1: the theme is printed in
+the runner's NOTE lines, so it must stay on one line. It exits 0 only
+when every applicable step passes; exit 1 names the first failing step, its
+exit code, and the repair the gate's own output names. Every invocation runs
+the chain from step 1 and reports the retry count (the retry rule below:
+re-run the one command after a fix; maximum 3 retry cycles). The commands
+below remain the canonical chain — the runner executes them and the
+doc-truth tests pin the runner to this section.
+
+Every command in steps 1–8 and step 12 reads its stores through one shared,
+line-numbered reader. A store line that is not valid JSON or not a JSON
+object — and, for a source row in steps 5 and 12, a missing `source_id` —
+exits 1 before anything is fetched or written, with one error line naming
+the file and its 1-based line number: one `{"error": ...}` line on stderr in
+steps 1–8, one `ERROR:` line in step 12. For step 12 a source row whose
+`source_id` is not a 16-hex id — 16 lowercase hex characters,
+`^[0-9a-f]{16}$`, the shape `schemas/source.schema.json` pins and the only
+shape that may name a snapshot file — is refused the same way, so no id
+ever becomes a path outside `<run_dir>/snapshots/`. A
+`display_numbers.json` that is not valid JSON or is valid JSON but not an
+object — the map steps 1, 3, 4, 5 and 7 read — is refused the same way
+before anything is written: one `{"error": ...}` line on stderr naming the
+file. Fix the named line or re-create the run, then re-run the chain from
+step 1; for a damaged display-number map, delete or fix the file, then run
+step 1 — it refuses the same file rather than numbering afresh over it — to
+write a fresh map.
+
 1. **Numbering — save the display-number map** — save the run's map
    (`<run_dir>/display_numbers.json`). Keeps every number already saved and
    appends newly registered sources, so re-running never changes what a
@@ -186,8 +256,11 @@ gates (steps 9–15) judge the final report and its render.
    python3 scripts/citation_manager.py assign-display-numbers --dir <run_dir>
    ```
 
-   Exit 0 = map printed and saved. Exit 1 only from the `--cited-order` guards
-   (no extraction rows, unregistered cited ids, or a numbering conflict):
+   Exit 0 = map printed and saved. Exit 1 only from a damaged store line
+   or a damaged display-number map (the rule above the steps — a map
+   that cannot be read is refused, never numbered afresh over) or from
+   the `--cited-order` guards (no extraction rows, unregistered cited
+   ids, or a numbering conflict):
    `--cited-order` is a standalone mode that refuses to change numbers an
    existing report uses — `renumber-report` is the step that renumbers.
    Nothing is written on exit 1.
@@ -201,7 +274,7 @@ gates (steps 9–15) judge the final report and its render.
    ```
 
    Exit 0 = ok (JSON: `claims_added`, `claims_skipped`); exit 1 = report not
-   found.
+   found, or a damaged `claims.jsonl` line.
 
 3. **Numbering — link the draft's claims** — resolve each `[N]` to a source
    through the saved display-number map, then link claims to evidence rows:
@@ -210,7 +283,9 @@ gates (steps 9–15) judge the final report and its render.
    python3 scripts/verify_claim_support.py link --dir <run_dir>
    ```
 
-   Exit 0 = ok. Exit 0 also when some citation numbers stay unresolved (they
+   Exit 0 = ok; exit 1 = a damaged store line or a damaged
+   display-number map (the rule above the steps).
+   Exit 0 also when some citation numbers stay unresolved (they
    are listed in the JSON as `unresolved_citation_numbers`) — a number with no
    source is a defect in the draft; fix it before going on. When
    `display_numbers.json` is missing, link warns on stderr and falls back to
@@ -225,7 +300,8 @@ gates (steps 9–15) judge the final report and its render.
    ```
 
    Exit 0 = ok (markers rewritten, bibliography regenerated, new map saved).
-   Exit 1 = report not found, no saved map, no extraction rows in
+   Exit 1 = report not found, no saved map, a damaged display-number map
+   (the rule above the steps), no extraction rows in
    `claims.jsonl`, cited source ids not registered, stale markers, or claims
    that no longer match the report — the error names the step to re-run
    (`extract` then `link`); nothing is written on exit 1.
@@ -237,7 +313,9 @@ gates (steps 9–15) judge the final report and its render.
    python3 scripts/citation_manager.py export-bibliography --dir <run_dir> --style markdown
    ```
 
-   Exit 0 = printed (`--style json` for JSON). Entries read
+   Exit 0 = printed (`--style json` for JSON); exit 1 = a damaged
+   `sources.jsonl` line, a source row with no `source_id`, or a damaged
+   display-number map (the rule above the steps). Entries read
    `[N] Author (Year). "Title". URL`, cited sources only.
 
 6. **Claim support — extract the final report** — step 4 rewrote the
@@ -248,7 +326,8 @@ gates (steps 9–15) judge the final report and its render.
    python3 scripts/extract_claims.py extract --report <run_dir>/report.md --dir <run_dir>
    ```
 
-   Exit 0 = ok; exit 1 = report not found.
+   Exit 0 = ok; exit 1 = report not found, or a damaged `claims.jsonl`
+   line.
 
 7. **Claim support — link the final report** — resolve the final `[N]`
    markers through the cited-order map step 4 saved:
@@ -257,7 +336,9 @@ gates (steps 9–15) judge the final report and its render.
    python3 scripts/verify_claim_support.py link --dir <run_dir>
    ```
 
-   Exit 0 = ok; `unresolved_citation_numbers` must be empty.
+   Exit 0 = ok; exit 1 = a damaged store line or a damaged
+   display-number map (the rule above the steps);
+   `unresolved_citation_numbers` must be empty.
 
 8. **Claim support — verify** — score the report's claims against their
    linked evidence; the chain uses strict mode:
@@ -316,8 +397,13 @@ gates (steps 9–15) judge the final report and its render.
    missing sections, citations missing from the bibliography, uncited
    bibliography entries, numbering gaps, contested facets the Perspectives
    section does not cover, truncation or placeholder text, broken internal
-   links, unreadable report or manifest. Without `--manifest` the
-   contested-facets gate is skipped, so always pass it.
+   links, unreadable report or manifest. A bibliography below the format's
+   source floor fails the same way; `--allow-below-floor "<reason>"`
+   delivers it as a WARN with the justification recorded in the manifest's
+   `qa_notes` (without `--manifest` the reason is unrecorded; the first
+   reason recorded stands, and a re-run with another reason writes nothing
+   — its WARN says so). Without
+   `--manifest` the contested-facets gate is skipped, so always pass it.
 
 10. **Readability gate** — citation density and prose grade over the body
     before the bibliography; pipeline-internals leakage over the whole
@@ -378,17 +464,43 @@ gates (steps 9–15) judge the final report and its render.
     line with its reason. Plain-text output carries no hex ids; `--json`
     keeps them.
 
+    The fetched text is saved as a run artifact: each reachable cited
+    source's page text is written to `<run_dir>/snapshots/<source_id>.txt`
+    (the normalised page text) with one append-only `snapshots.jsonl`
+    ledger row — `source_id`, `url`, `fetched_at` (ISO 8601), `status`,
+    `content_sha256`, `file` (path relative to the run dir), as
+    `schemas/source_snapshot.schema.json` describes. Re-fetching a source
+    refreshes its snapshot file and appends a new ledger row; unreachable
+    and non-http sources record no snapshot; `sources.jsonl` and
+    `evidence.jsonl` are untouched. When a fetch fails and a saved copy
+    exists, the quotes are checked against the saved copy and the source
+    is reported as covered (a `NOTE:` line saying its quotes were checked
+    against the saved snapshot); `--json` result rows carry the snapshot
+    file the check used.
+
     ```bash
     python3 scripts/verify_citations_v2.py --dir <run_dir>
     ```
 
     Exit 0 = every reachable checked source verified, zero fidelity
     misses; exit 1 = any fidelity miss on a reachable source,
-    `sources.jsonl` has no rows, a display number whose source is not
-    registered, or an unreadable `display_numbers.json` (re-run steps
-    1–5); exit 2 = every checked source unreachable (recorded, not
-    failed); exit 4 = no network: citations could not be checked — the
-    same result as step 11, so follow step 11's exit-4 steps exactly (add
+    `sources.jsonl` has no rows, a run store file that is missing,
+    unreadable or holds a damaged line (the rule above the steps — a
+    source row with no `source_id`, or one whose `source_id` is not a
+    16-hex id, is one), a display number whose source
+    is not registered, or an unreadable `display_numbers.json` (delete or
+    fix the file, then run step 1 — it refuses the same file — to write a
+    fresh map); exit 2 = every checked source unreachable (recorded, not
+    failed — a source checked against its snapshot is checked, not
+    unreachable); exit 4 = no network: citations could not be checked —
+    every fetch failed with a network error *and no snapshot covered a
+    checked source*. With no network and snapshots covering some checked
+    sources, the covered sources are still verified against their saved
+    copies and the run reports the split in one `NOTE:` line (how many
+    sources were covered by saved snapshots, how many had no snapshot
+    and were not checked) — this is not the exit-4 result, and the exit
+    keeps its documented meaning above. Otherwise the exit-4 result is
+    the same as step 11, so follow step 11's exit-4 steps exactly (add
     the note under the title, mark `qa_notes`, keep going through render
     and delivery, tell the user; do not retry). If step 11 already
     exited 4, the note and the `qa_notes` entry are already there: do
@@ -397,11 +509,15 @@ gates (steps 9–15) judge the final report and its render.
 13. **Render** — build the self-contained themed HTML report:
 
     ```bash
-    python3 scripts/render_report.py --report <run_dir>/report.md --manifest <run_dir>/run_manifest.json --format <format> --out <run_dir>/report.html
+    python3 scripts/render_report.py --report <run_dir>/report.md --manifest <run_dir>/run_manifest.json --format <format> --theme <theme> --out <run_dir>/report.html
     ```
 
     Exit 0 = HTML written to `--out`; exit 1 = report or manifest missing or
-    invalid JSON.
+    invalid JSON, or `<theme>` naming no theme that loads — the renderer's
+    one `ERROR:` line names the theme and nothing is written (make
+    `intake.theme` in the run manifest a theme that exists under `themes/`,
+    or the path of a custom theme folder — which the intake menu's
+    free-text answer also names — then re-run the chain from step 1).
 
 14. **Render completeness** — verify the rendered HTML still holds the
     authored report: every section heading and body line, every citation
@@ -419,15 +535,16 @@ gates (steps 9–15) judge the final report and its render.
     renderer dropped authored content: fix the report or the theme and
     re-render — never edit the generated HTML.
 
-15. **Theme QA** — check the rendered HTML against the theme (self-contained,
-    on-palette, no forbidden colours or fonts):
+15. **Theme QA** — check the rendered HTML against the theme it was rendered
+    in — `<theme>`, the value step 13 took (self-contained, on-palette, no
+    forbidden colours or fonts):
 
     ```bash
-    python3 scripts/check_theme.py <run_dir>/report.html
+    python3 scripts/check_theme.py <run_dir>/report.html --theme <theme>
     ```
 
     Exit 0 = no ERRORs (WARNs allowed); exit 1 = at least one ERROR; exit 2 =
-    theme could not be loaded.
+    `<theme>` could not be loaded.
 
 Every step is safe to re-run: on a report that is already renumbered, steps
 1–5 leave its numbers as they are. If ANY gate fails: read the error output —

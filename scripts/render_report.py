@@ -168,7 +168,9 @@ def _perspectives_block(heading, facets, anchor, valid_ns):
 
 
 def _bib_note(note):
-    return f'<p class="rf-ref-note">{esc(note["text"])}</p>'
+    # rf-fine is page.css's own small muted note style, so a note reads as
+    # a note beside the 14px source rows; the hook class stays
+    return f'<p class="rf-ref-note rf-fine">{esc(note["text"])}</p>'
 
 
 # Styles the title note. Passed to page() only when the model has a note,

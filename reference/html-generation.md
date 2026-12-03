@@ -35,7 +35,7 @@ On failure the gate output names the repair. Full thresholds:
 ### Step 2: Render the themed report
 
 ```bash
-python3 scripts/render_report.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format] --out [report.html]
+python3 scripts/render_report.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format] --theme <theme> --out [report.html]
 ```
 
 - `--report` takes the finished report markdown; the render model is built
@@ -47,7 +47,13 @@ python3 scripts/render_report.py --report [report.md] --manifest [run_dir]/run_m
   `research-summary` / `comprehensive-report` / `discovery-catalog`);
   default: the run manifest's `format` field, else inferred from the report.
 - `--theme <name|path>` selects a theme: a name under `themes/` or a path to
-  a theme folder. Default: `neutral`.
+  a theme folder. Default: `neutral`; the shipped themes are `neutral`,
+  `paper` (warm cream, serif), `slate` (cool blue-grey) and `ink` (near-black
+  page, light ink, cool accents — the dark look). The theme is the one
+  chosen at intake, read from `intake.theme` in the run manifest (`neutral`
+  when the run records none), and the same value goes to every renderer and
+  to `check_theme.py`. On a research run that is the `<theme>` of every
+  command below.
 - `--out` optionally names the output file — a single self-contained HTML
   page. Omitted, the report is written beside its input under the input's
   stem (`report.md` → `report.html`, `render_model.json` →
@@ -109,14 +115,14 @@ report or the theme and re-render, never the generated HTML.
 ### Step 4: Theme QA gate
 
 ```bash
-python3 scripts/check_theme.py [report.html] [--theme <name|path>]
+python3 scripts/check_theme.py [report.html] --theme <theme>
 ```
 
 Must report 0 errors before the report is delivered. Fix every ERROR and
 re-render; resolve WARNs or record the justification in the run manifest's
 `qa_notes` field. Exit 0 = no errors (WARNs allowed); exit 1 = at least
-one ERROR; exit 2 = the theme could not be loaded. Pass
-`--theme` when Step 2 used a non-default theme.
+one ERROR; exit 2 = the theme could not be loaded. `<theme>` is Step 2's
+theme: the gate checks the page against the theme it was rendered in.
 
 Besides the standing rules (forbidden colors, external references,
 undeclared fonts, text in the motif keep-out — full list in
@@ -148,7 +154,7 @@ an exported plan, or choosing layouts — the authoring guide is
 guide, rendered straight from the report.
 
 ```bash
-python3 scripts/render_deck.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format] --out [deck.html]
+python3 scripts/render_deck.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format] --theme <theme> --out [deck.html]
 ```
 
 `--report`, `--manifest`, `--format`, and `--theme <name|path>` behave exactly
@@ -161,7 +167,7 @@ finding slides, one slide per contested facet, sources).
 Gate the deck the same way:
 
 ```bash
-python3 scripts/check_theme.py [deck.html] [--theme <name|path>]
+python3 scripts/check_theme.py [deck.html] --theme <theme>
 ```
 
 `check_theme.py` must report 0 errors on the deck too before it is delivered
@@ -185,7 +191,7 @@ including rendering from a slide list with `--slides [deck.json]` — is
 covered in [slide-decks.md](./slide-decks.md):
 
 ```bash
-python3 scripts/render_pptx.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format] --out [deck.pptx]
+python3 scripts/render_pptx.py --report [report.md] --manifest [run_dir]/run_manifest.json --format [format] --theme <theme> --out [deck.pptx]
 ```
 
 `--report`, `--manifest`, `--format`, and `--theme <name|path>` behave exactly
@@ -197,7 +203,7 @@ prints the path: `deck.json` → `deck.pptx`; a report or model →
 Gate the `.pptx` the same way:
 
 ```bash
-python3 scripts/check_theme.py [deck.pptx] [--theme <name|path>]
+python3 scripts/check_theme.py [deck.pptx] --theme <theme>
 ```
 
 `check_theme.py` must report 0 errors on the `.pptx` too before it is
@@ -233,10 +239,18 @@ live there too.
 | `fonts` | `family`, `fallback` stack, `css` (the `@font-face` file to embed) |
 | `footer` | footer label template (`{title}`, `{section}`) |
 | `motif` | background motif: `enabled`, `tints_a`, `tints_b`, `ratio`, `line` |
-| `qa` | gate rules: `allowed_colors`, `forbidden_colors` (hex → reason), `forbid_dark_surfaces` |
+| `qa` | gate rules: `allowed_colors`, `forbidden_colors` (hex → reason), `mode` (`light` or `dark` — the surface polarity the gate expects) |
 
 A new theme is exercised only through the renderer: re-run Step 2 with
-`--theme <name>` and gate the output with Step 4. A theme whose `fonts.css`
+`--theme <name>` and gate the output with Step 4. The gate reads the theme's
+own tokens on every run: any text/background pair below its WCAG floor is an
+ERROR (`ink` and `body` text ≥ 7:1 on `surface`, `fill` and both tint-1
+grounds; `muted` text, links, the eyebrow inks and button text ≥ 4.5:1), and
+a surface of the wrong polarity for the declared `mode` is a WARN — so a
+dark theme declares `"mode": "dark"`. A theme that still carries the retired
+`forbid_dark_surfaces` flag fails to load with `qa.mode: missing key` and the
+replacement named: swap it for `"mode": "light"` (what `true` enforced) or
+`"dark"`. A theme whose `fonts.css`
 or `logo` resolves outside its folder (including through a symlink) fails to
 load, and every renderer exits 1 with one clean `ERROR:` line naming the
 field.
@@ -273,6 +287,12 @@ below can make the PDF from it instead.
 If pagination is poor, consult
 [weasyprint_guidelines.md](./weasyprint_guidelines.md); fix problems in the
 theme (`theme.json`) or the report, never by editing the generated HTML.
+
+Dark themes and paper: a theme carries one palette and the print rules keep
+it, so a report rendered under `ink` (`qa.mode: "dark"`) prints as it renders
+— near-black grounds, light ink — on every page. The contract has no print
+palette, and none is added here. For a PDF meant for paper, render under a
+light theme (`neutral`, `paper`, `slate`) instead.
 
 **Installing WeasyPrint.** A bare `pip install` is refused or unavailable
 on PEP 668 systems (Arch, Debian 12+, Ubuntu 23.04+, Homebrew Python), so:

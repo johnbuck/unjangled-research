@@ -14,24 +14,44 @@ this re-fetches each cited source and checks the quoted text. Disagreements
 between the two are findings, not noise. Bot-walls (403) are expected
 weather: they mean "unverifiable this pass," not "fabricated."
 
+The fetched text is also saved as a run artifact: each reachable cited
+source's page text lands in <run_dir>/snapshots/<source_id>.txt with
+one append-only snapshots.jsonl ledger row (source_id, url, fetched_at,
+status, content_sha256, file). When a fetch fails and a saved copy
+exists, the quotes are checked against the saved copy and the source
+is reported as covered; with no network the covered/uncovered split
+is a NOTE and the exit-4 result fires only when no snapshot covered a
+checked source (a checked source is not unreachable), so every exit
+code keeps its documented meaning.
+
+Only a source_id in the schema's shape (16 lowercase hex characters,
+the pattern schemas/source.schema.json pins) names a snapshot file: a
+sources.jsonl row with any other id is refused at the read, and the
+write path and the read path refuse any other id before a file is
+opened, so nothing is ever written or read outside <run_dir>/snapshots/.
+
 The checked set is the run's display_numbers.json -- the cited map
 citation_manager.py assign-display-numbers and renumber-report write.
 Uncited registered sources are not fetched and are counted as
 'uncited (not checked)'. Without display_numbers.json every registered
 source is checked, as before, and a NOTE says renumber-report writes
-the map. Plain-text output carries no hex ids (--json keeps them).
+the map. Plain-text output carries no hex ids (--json keeps them; a
+--json result row carries the snapshot file its check used).
 
 Exit codes:
     0  every reachable checked source verified, zero fidelity misses
     1  any fidelity miss on a reachable source, no sources to check
-       (empty sources.jsonl), a run store file missing, unreadable or
-       malformed (sources.jsonl, evidence.jsonl), a display number
-       whose source is not registered, or an unreadable
-       display_numbers.json
+        (empty sources.jsonl), a run store file missing, unreadable or
+        malformed (sources.jsonl, evidence.jsonl), a source row with no
+        source_id or with one that is not a 16-hex id (the schema's
+        shape -- the id names the snapshot file, so nothing else may
+        become one), a display number whose source is not registered, or
+        an unreadable display_numbers.json
     2  every checked source unreachable (nothing verifiable — recorded, not failed)
     4  no network: citations could not be checked — every fetch failed
-       with a network error (deliver the report marked "citations not
-       checked"; reference/quality-gates.md step 11)
+        with a network error and no snapshot covered a checked source
+        (deliver the report marked "citations not checked";
+        reference/quality-gates.md step 11)
 """
 
 try:
@@ -40,6 +60,7 @@ except ModuleNotFoundError:  # python -I / -P: script dir not on sys.path
     pass
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -47,18 +68,25 @@ import re
 import sys
 import urllib.request
 import urllib.error
+from datetime import datetime, timezone
 
-# Shared "no network" rule (epic 2, E2-R1): imported after the scripts
+# Shared "no network" rule, the append-only store primitive and the
+# line-numbered store read (epic 2, E2-R1): imported after the scripts
 # dir is guaranteed on sys.path (it is sys.path[0] when run as a script;
 # tests insert it; the explicit insert keeps -I runs working).
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+from jsonl_helpers import (SOURCE_ID_PATTERN, StoreLineError,  # noqa: E402
+                           append_jsonl, is_source_id,
+                           read_jsonl_objects)
 from network_errors import (NO_NETWORK_EXIT, NO_NETWORK_NOTE,  # noqa: E402
                             is_network_error, no_network)
 
 UA = 'unjangled-research/3.5 (citation-verifier)'
 MIN_QUOTE_LEN = 20
+SNAPSHOTS_DIR = 'snapshots'
+SNAPSHOT_LEDGER = 'snapshots.jsonl'
 
 # Content a reader never sees: comments, scripts, styles, templates.
 _HIDDEN_RE = re.compile(
@@ -139,22 +167,94 @@ def _reason(exc: "Exception | None") -> str:
     return text[:80]
 
 
+def snapshot_rel_path(source_id: str) -> "str | None":
+    """The snapshot file's path relative to the run dir -- the one path
+    the write path and the read path share. None for a source_id that
+    is not in the schema's 16-hex shape: such an id names no file, so
+    no path is ever built from it."""
+    if not is_source_id(source_id):
+        return None
+    return f'{SNAPSHOTS_DIR}/{source_id}.txt'
+
+
+def write_snapshot(run_dir: str, source_id: str, url: str, text: str) -> "tuple[dict | None, str | None]":
+    """The snapshot write path: write <run_dir>/snapshots/<source_id>.txt
+    (the page text after its normalisation) and append one
+    snapshots.jsonl ledger row (source_id, url, fetched_at, status,
+    content_sha256, file relative to the run dir). Re-fetching a source
+    refreshes its file and appends a new row -- the ledger is
+    append-only like the other run stores. Returns (row, None), or
+    (None, reason) when the source_id is not in the schema's 16-hex
+    shape -- checked before any file is opened, since the id is the
+    file name and nothing else may become a path -- or when the run
+    folder could not be written; the caller decides how to report that.
+    This is the one write path: backfill_snapshots.py saves legacy
+    runs' snapshots through it."""
+    if not is_source_id(source_id):
+        return None, (f'source_id {source_id!r} is not a 16-hex id '
+                      f'(the schema\'s shape, {SOURCE_ID_PATTERN}) -- no '
+                      'snapshot file can be named for it')
+    row = {
+        'source_id': source_id,
+        'url': url,
+        'fetched_at': datetime.now(timezone.utc).isoformat(),
+        'status': 'ok',
+        'content_sha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
+        'file': snapshot_rel_path(source_id),
+    }
+    try:
+        os.makedirs(os.path.join(run_dir, SNAPSHOTS_DIR), exist_ok=True)
+        with open(os.path.join(run_dir, SNAPSHOTS_DIR,
+                               f'{source_id}.txt'), 'w',
+                  encoding='utf-8') as f:
+            f.write(text)
+        append_jsonl(os.path.join(run_dir, SNAPSHOT_LEDGER), row)
+    except OSError as exc:
+        return None, (exc.strerror or str(exc))
+    return row, None
+
+
+def read_snapshot(run_dir: str, source_id: str) -> "str | None":
+    """The saved page text for one source, or None when no snapshot
+    exists (or it cannot be read -- a snapshot that cannot be read
+    covers nothing). A source_id outside the schema's 16-hex shape is
+    the same None, and no file is opened for it."""
+    if not is_source_id(source_id):
+        return None
+    try:
+        with open(os.path.join(run_dir, SNAPSHOTS_DIR,
+                               f'{source_id}.txt'), encoding='utf-8') as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         prog='verify_citations_v2',
         description='Quote-fidelity check for unjangled-research: re-fetch '
-                    'each cited source and\nconfirm its stored direct quotes '
-                    'appear in the page text',
+                    'each cited source,\nconfirm its stored direct quotes '
+                    'appear in the page text, and save each\nfetched page '
+                    'as a run snapshot',
         epilog="""\
 Exit codes:
   0  every reachable checked source verified, zero fidelity misses
   1  any fidelity miss on a reachable source, no sources to check, a
      run store file missing, unreadable or malformed (sources.jsonl,
-     evidence.jsonl), a display number whose source is not registered,
-     or an unreadable display_numbers.json
+     evidence.jsonl), a source row with no source_id or with one that
+     is not a 16-hex id (the schema's shape: the id names the snapshot
+     file), a display number whose source is not registered, or an
+     unreadable display_numbers.json
   2  every checked source unreachable (recorded, not failed)
   4  no network: citations could not be checked -- deliver the report
      marked "citations not checked" (reference/quality-gates.md step 11)
+
+Each reachable cited source's page text is saved under snapshots/ with
+a snapshots.jsonl ledger row; when a fetch fails and a saved copy
+exists, quotes are checked against the saved copy, so exit 4 fires
+only when no snapshot covered a checked source. Only a source_id in
+the schema's shape (16 lowercase hex characters) names a snapshot
+file; a row with any other id is refused before any fetch.
 
 Only the sources in the run's display_numbers.json are checked; uncited
 registered sources are counted as uncited (not checked). Without that
@@ -170,12 +270,19 @@ map every registered source is checked and a NOTE says so.
         stays pure JSON, so they go to stderr there."""
         print(line, file=sys.stderr if args.json else sys.stdout)
 
-    def read_store(path: str) -> "list[dict]":
+    def read_store(path: str,
+                   require: "tuple[str, ...]" = (),
+                   id_shape: "tuple[str, ...]" = ()) -> "list[dict]":
         """Read one JSONL store; a file that is missing or unreadable is
-        one ERROR line and exit 1, not a traceback."""
+        one ERROR line and exit 1, not a traceback -- and so is a line
+        that is not valid JSON or not a JSON object: the shared reader's
+        error names the file and its line. ``require`` and ``id_shape``
+        are the reader's: a row without one of the required fields (a
+        source row with no source_id), or with a source_id that is not
+        in the schema's 16-hex shape, is the same one ERROR line, before
+        any fetch."""
         try:
-            with open(path, encoding='utf-8') as f:
-                return [json.loads(l) for l in f if l.strip()]
+            return read_jsonl_objects(path, require, id_shape)
         except FileNotFoundError:
             emit_note(f'ERROR: {os.path.basename(path)} is missing in '
                       f'{args.dir}; run citation_manager.py init-run and '
@@ -187,13 +294,24 @@ map every registered source is checked and a NOTE says so.
                       f'({exc.strerror or exc}); fix its permissions, '
                       'then run verify_citations_v2 again')
             sys.exit(1)
+        except StoreLineError as exc:
+            emit_note(f'ERROR: {exc}; fix the file or re-create the run, '
+                      'then run verify_citations_v2 again')
+            sys.exit(1)
         except ValueError as exc:
             emit_note(f'ERROR: {path} is not valid JSON Lines ({exc}); '
                       'fix the file or re-create the run, then run '
                       'verify_citations_v2 again')
             sys.exit(1)
 
-    sources = read_store(os.path.join(args.dir, 'sources.jsonl'))
+    # A source row with no source_id can never be numbered, fetched as
+    # itself or reported by label: it is refused at the read, its line
+    # named, with or without a display map. So is a row whose source_id
+    # is not in the schema's 16-hex shape: the id is the snapshot's file
+    # name, and nothing else may become one, so the row is refused
+    # before any fetch could save under it.
+    sources = read_store(os.path.join(args.dir, 'sources.jsonl'),
+                         require=('source_id',), id_shape=('source_id',))
     evidence = read_store(os.path.join(args.dir, 'evidence.jsonl'))
 
     # E2-R5: the checked set is the cited set in display_numbers.json.
@@ -226,6 +344,10 @@ map every registered source is checked and a NOTE says so.
     unreachable = 0
     skipped_short = 0
     uncited = 0
+    # Snapshots: rows written this pass, and sources whose quotes were
+    # checked against a saved copy (a fetch failed, the copy existed).
+    snapshots_saved = 0
+    snapshot_checked = 0
     # E2-R1 accounting: every fetch of a checked source is one attempt;
     # the ones that failed with a network error feed the shared rule.
     net_attempts = 0
@@ -238,6 +360,34 @@ map every registered source is checked and a NOTE says so.
         if display is not None and src['source_id'] in display:
             return f"[{display[src['source_id']]}] {title} ({url})"
         return f"{title} ({url})"
+
+    def check_quotes(src: dict, sid, page: str, snapshot) -> None:
+        """Check one source's direct quotes against one page text -- the
+        live page or a saved snapshot -- recording each result row with
+        the snapshot file the check used (None when none was saved)."""
+        nonlocal skipped_short
+        src_quotes = [e for e in evidence
+                      if e.get('source_id') == sid and e.get('evidence_type') == 'direct_quote']
+        for q_row in src_quotes:
+            q = norm_text(q_row.get('quote', ''))
+            if len(q) < MIN_QUOTE_LEN:
+                skipped_short += 1
+                results.append({'source_id': sid, 'evidence_id': q_row['evidence_id'],
+                                'status': f'skipped (short quote, <{MIN_QUOTE_LEN} chars)',
+                                'snapshot': snapshot})
+                emit_note(f'NOTE: {label(src)} quote too short to check '
+                          f'(under {MIN_QUOTE_LEN} characters) — skipped, not a miss')
+                continue
+            ok = quote_in_page(q, page)
+            results.append({'source_id': sid, 'evidence_id': q_row['evidence_id'],
+                            'status': 'verified' if ok else 'MISS',
+                            'snapshot': snapshot})
+            if ok:
+                emit_note(f'NOTE: {label(src)} quote verified')
+            else:
+                misses.append(q_row['evidence_id'])
+                emit_note(f'ERROR: {label(src)} quote not found: '
+                          f'"{q[:80]}" — correct or remove this quote')
 
     # A cited display number whose source is not registered is a defect
     # the network cannot explain; it keeps exit 1 even without a network.
@@ -255,13 +405,15 @@ map every registered source is checked and a NOTE says so.
         if display is not None and sid not in display:
             uncited += 1
             results.append({'source_id': sid, 'url': url[:80],
-                            'status': 'uncited (not checked)'})
+                            'status': 'uncited (not checked)',
+                            'snapshot': None})
             emit_note(f'NOTE: {label(src)} uncited — not checked')
             continue
         check_list.append(src)
         if not url.startswith('http'):
             results.append({'source_id': sid, 'url': url,
-                            'status': 'skipped (non-http)'})
+                            'status': 'skipped (non-http)',
+                            'snapshot': None})
             emit_note(f'NOTE: {label(src)} skipped (non-http locator) — '
                       'nothing to fetch')
             continue
@@ -270,44 +422,51 @@ map every registered source is checked and a NOTE says so.
         if exc is not None and is_network_error(exc):
             net_failures += 1
         if 200 <= code < 300 and body:
+            # The live fetch is the source of a new snapshot: the page
+            # text is saved before the quotes are checked against it.
             page = page_text(body)
-            src_quotes = [e for e in evidence
-                          if e.get('source_id') == sid and e.get('evidence_type') == 'direct_quote']
-            for q_row in src_quotes:
-                q = norm_text(q_row.get('quote', ''))
-                if len(q) < MIN_QUOTE_LEN:
-                    skipped_short += 1
-                    results.append({'source_id': sid, 'evidence_id': q_row['evidence_id'],
-                                    'status': f'skipped (short quote, <{MIN_QUOTE_LEN} chars)'})
-                    emit_note(f'NOTE: {label(src)} quote too short to check '
-                              f'(under {MIN_QUOTE_LEN} characters) — skipped, not a miss')
-                    continue
-                ok = quote_in_page(q, page)
-                results.append({'source_id': sid, 'evidence_id': q_row['evidence_id'],
-                                'status': 'verified' if ok else 'MISS'})
-                if ok:
-                    emit_note(f'NOTE: {label(src)} quote verified')
-                else:
-                    misses.append(q_row['evidence_id'])
-                    emit_note(f'ERROR: {label(src)} quote not found: '
-                              f'"{q[:80]}" — correct or remove this quote')
+            row = None
+            write_err = None
+            if sid:
+                row, write_err = write_snapshot(args.dir, sid, url, page)
+            if row is not None:
+                snapshots_saved += 1
+                check_quotes(src, sid, page, row['file'])
+            else:
+                if write_err is not None:
+                    emit_note(f'NOTE: {label(src)} snapshot could not be '
+                              f'saved ({write_err}) — quotes still checked '
+                              'against the live page')
+                check_quotes(src, sid, page, None)
         else:
-            unreachable += 1
             reason = f'HTTP {code}' if code != -1 else _reason(exc)
-            results.append({'source_id': sid, 'url': url[:80],
-                            'status': f'unreachable ({reason})'})
-            emit_note(f'NOTE: {label(src)} unreachable ({reason}) — '
-                      'quotes not checked')
+            saved = read_snapshot(args.dir, sid)
+            if saved is not None:
+                # A saved copy covers the source: its quotes are checked
+                # against the snapshot, so it is checked, not unreachable.
+                snapshot_checked += 1
+                emit_note(f'NOTE: {label(src)} fetch failed ({reason}) — '
+                          'quotes checked against the saved snapshot')
+                check_quotes(src, sid, saved, snapshot_rel_path(sid))
+            else:
+                unreachable += 1
+                results.append({'source_id': sid, 'url': url[:80],
+                                'status': f'unreachable ({reason})',
+                                'snapshot': None})
+                emit_note(f'NOTE: {label(src)} unreachable ({reason}) — '
+                          'quotes not checked')
 
     report = {
         'run_dir': os.path.abspath(args.dir),
         'sources_checked': len(check_list),
-        'reachable': len(check_list) - unreachable,
+        'reachable': len(check_list) - unreachable - snapshot_checked,
         'unreachable': unreachable,
         'skipped_short_quotes': skipped_short,
         'fidelity_misses': len(misses),
         'miss_ids': misses,
         'detail': results,
+        'snapshots_saved': snapshots_saved,
+        'snapshot_checked': snapshot_checked,
     }
     if display is not None:
         report['cited_only'] = True
@@ -315,17 +474,29 @@ map every registered source is checked and a NOTE says so.
 
     # Exit order (E2-R1/E2-R5): a defect the network cannot explain keeps
     # exit 1; then the no-network result (exit 4) replaces every other
-    # outcome, exactly as in verify_citations.py; then today's rules.
-    hit_no_network = not missing_ids and no_network(net_attempts, net_failures)
+    # outcome, exactly as in verify_citations.py -- but only when no
+    # snapshot covered a checked source: a covered source's quotes were
+    # checked, so "citations could not be checked" would be false and the
+    # covered/uncovered split is a NOTE instead; then today's rules.
+    all_fetches_net_failed = no_network(net_attempts, net_failures)
+    hit_no_network = (not missing_ids and snapshot_checked == 0
+                      and all_fetches_net_failed)
     if hit_no_network:
         report['no_network'] = True
 
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print(f"--- {report['reachable']} reachable / {unreachable} unreachable / "
-              f"{len(misses)} misses / {skipped_short} skipped (short quotes)"
-              + (f" / {uncited} uncited (not checked)" if display is not None else ""))
+        summary = (f"--- {report['reachable']} reachable / {unreachable} "
+                   f"unreachable / {len(misses)} misses / "
+                   f"{skipped_short} skipped (short quotes)")
+        if snapshot_checked:
+            summary += f" / {snapshot_checked} checked against snapshots"
+        if snapshots_saved:
+            summary += f" / {snapshots_saved} snapshots saved"
+        if display is not None:
+            summary += f" / {uncited} uncited (not checked)"
+        print(summary)
 
     for num, _sid in sorted(missing_ids, key=lambda t: str(t[0])):
         emit_note(f'ERROR: display number [{num}] names a source that is not '
@@ -334,6 +505,15 @@ map every registered source is checked and a NOTE says so.
     if hit_no_network:
         emit_note(NO_NETWORK_NOTE)
         sys.exit(NO_NETWORK_EXIT)
+    if all_fetches_net_failed and snapshot_checked > 0:
+        emit_note(
+            f'NOTE: no network, but {snapshot_checked} of {len(check_list)} '
+            f'checked sources were covered by saved snapshots — their '
+            f'quotes were checked against the saved copies; {unreachable} '
+            f'had no snapshot and were not checked. This is not the '
+            f'no-network result: citations were partially checked. Deliver '
+            f'the report and tell the user which quotes were verified from '
+            f'the saved copies.')
     if missing_ids:
         sys.exit(1)
     if misses:

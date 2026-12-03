@@ -48,6 +48,24 @@ Full numbering flow (epic 3 documents this sequence):
     none is saved) gives a source, because renumber-report and link read
     the report's markers through that map. --force overrides.
 
+  Every subcommand reads its stores (sources.jsonl, claims.jsonl)
+  through the shared guarded reader (epic 6 story 3, E6-R3): a store
+  line that is not valid JSON or not a JSON object is one {"error": ...}
+  line on stderr naming the file and its line number, exit 1, with
+  nothing written -- never a traceback. export-bibliography also refuses
+  a source row with no source_id the same way (its line is named).
+
+  Every command that reads display_numbers.json -- assign-display-numbers,
+  export-bibliography and renumber-report -- reads it through one shared
+  reader: a map that is not valid JSON, cannot be read, or is valid JSON
+  but not an object is one {"error": ...} line on stderr naming the file
+  and the repair (delete or fix the file, then run assign-display-numbers
+  to write a fresh map), exit 1, nothing written. assign-display-numbers
+  refuses rather than numbering afresh over a map it cannot read: a
+  report's [N] markers may already use the damaged map's numbers. A
+  missing map is still "no map saved", each command's rule for that as
+  before (registration order; renumber-report's not-found error).
+
 All state is append-only JSONL. No mutable citation numbers in state files.
 """
 
@@ -85,16 +103,23 @@ from bibliography import (  # noqa: E402
     split_bibliography,
 )
 from jsonl_helpers import (  # noqa: E402
+    DisplayMapError,
     append_jsonl,
     fail_json as _fail,
     json_type_name,
     parse_json_arg,
-    read_jsonl,
+    read_display_map,
     read_jsonl_guarded,
     require_run_dir,
 )
 
 DISPLAY_MAP_FILENAME = 'display_numbers.json'
+
+# The one repair every display-map reader names: step 1 refuses the same
+# file, so a fresh map is the repair.
+DISPLAY_MAP_REPAIR = ('delete or fix the file, then run '
+                      '"citation_manager.py assign-display-numbers --dir '
+                      '<run>" to write a fresh map')
 
 # Intake choices (epic 6) that init-run records in the manifest's
 # intake object when --outputs is passed. Mirrors the enums in
@@ -166,12 +191,18 @@ def display_map_path(run_dir: str) -> str:
 
 
 def load_display_map(run_dir: str) -> "dict[str, int] | None":
-    """Read display_numbers.json -> {source_id: display_number}, or None."""
+    """Read display_numbers.json -> {source_id: display_number}, or None
+    when no map is saved. A map that cannot be read as one -- not valid
+    JSON, unreadable, or valid JSON but not an object -- is one
+    {"error": ...} line on stderr and exit 1 before anything is written:
+    the saved numbers cannot be kept, so nothing is numbered afresh over
+    it (a report's [N] markers may already use the damaged map's
+    numbers)."""
     path = display_map_path(run_dir)
-    if not os.path.exists(path):
-        return None
-    with open(path) as f:
-        return json.load(f)
+    try:
+        return read_display_map(path)
+    except DisplayMapError as exc:
+        _fail(f'{path} {exc.reason}; {DISPLAY_MAP_REPAIR}')
 
 
 def save_display_map(run_dir: str, mapping: dict[str, int]) -> str:
@@ -217,16 +248,20 @@ def cited_order_ids(claims_rows: list[dict]) -> "list[str] | None":
     return ids
 
 
-def cited_order_map(run_dir: str) -> dict[str, int]:
+def cited_order_map(run_dir: str, command: str) -> dict[str, int]:
     """Cited-only, first-citation-order numbering from claims.jsonl.
 
     Fails loudly (exit 1) when claims.jsonl holds no extraction rows or
-    cites ids that are not registered in sources.jsonl.
+    cites ids that are not registered in sources.jsonl. Both stores are
+    read through read_jsonl_guarded, so a line that is not valid JSON or
+    not a JSON object is one JSON error line naming the file and its
+    line instead of a traceback; ``command`` is the subcommand that
+    error names as the one to re-run.
     """
     claims_path = os.path.join(run_dir, 'claims.jsonl')
     sources_path = os.path.join(run_dir, 'sources.jsonl')
-    claims = read_jsonl(claims_path)
-    sources = read_jsonl(sources_path)
+    claims = read_jsonl_guarded(claims_path, command)
+    sources = read_jsonl_guarded(sources_path, command)
 
     ids = cited_order_ids(claims)
     if ids is None:
@@ -652,14 +687,18 @@ def cmd_assign_display_numbers(args: argparse.Namespace) -> None:
     current numbering.
 
     Both modes write display_numbers.json, which link,
-    export-bibliography and renumber-report read.
+    export-bibliography and renumber-report read. A saved map that
+    cannot be read -- not valid JSON, unreadable, or valid JSON but not
+    an object -- is refused with one {"error": ...} line and exit 1,
+    nothing written: keeping every saved number needs the saved map, and
+    a report's [N] markers may already use its numbers.
     """
     sources_path = os.path.join(args.dir, 'sources.jsonl')
-    sources = read_jsonl(sources_path)
+    sources = read_jsonl_guarded(sources_path, 'assign-display-numbers')
     saved = load_display_map(args.dir)
 
     if args.cited_order:
-        mapping = cited_order_map(args.dir)
+        mapping = cited_order_map(args.dir, 'assign-display-numbers')
         current = saved if saved is not None else registration_order_map(sources)
         conflicts = map_conflicts(current, mapping)
         if conflicts and not args.force:
@@ -849,9 +888,17 @@ def cmd_export_bibliography(args: argparse.Namespace) -> None:
     display-number map when one has been saved (registration order
     otherwise). A cited-order map exports exactly the cited sources.
     The markdown style starts with the standard '## Sources' heading
-    (bibliography.py's STANDARD_HEADING)."""
+    (bibliography.py's STANDARD_HEADING). The sources are read with
+    source_id required: a row without one (absent, null, empty or not a
+    string) is one JSON error line naming the file and its line, exit 1
+    -- the row could never be numbered, and indexing it crashed with a
+    KeyError. A saved display_numbers.json that cannot be read -- not
+    valid JSON, unreadable, or not a JSON object -- is the same one JSON
+    error line and exit 1 (its repair names assign-display-numbers),
+    nothing written."""
     sources_path = os.path.join(args.dir, 'sources.jsonl')
-    sources = read_jsonl(sources_path)
+    sources = read_jsonl_guarded(sources_path, 'export-bibliography',
+                                 require=('source_id',))
 
     # Deduplicate by source_id, preserve order
     seen = set()
@@ -954,7 +1001,11 @@ def cmd_renumber_report(args: argparse.Namespace) -> None:
     with one {"error": ...} line carrying the shared rename message —
     exit 1, nothing written — because appending beside it would leave
     the report with two source lists. A report that already has two
-    accepted headings (two source lists) is refused the same way.
+    accepted headings (two source lists) is refused the same way. A
+    saved display_numbers.json that cannot be read -- not valid JSON,
+    unreadable, or not a JSON object -- is refused before anything is
+    written too: the report's markers are mapped through it, so a
+    damaged map is one JSON error line and exit 1.
     """
     run_dir = args.dir
     report_path = args.report or os.path.join(run_dir, 'report.md')
@@ -974,11 +1025,11 @@ def cmd_renumber_report(args: argparse.Namespace) -> None:
         sys.exit(1)
     old_num_to_sid = {int(num): sid for sid, num in old_map.items()}
 
-    new_map = cited_order_map(run_dir)  # exits 1 on bad claims data
+    new_map = cited_order_map(run_dir, 'renumber-report')  # exits 1 on bad claims data
 
     sources_path = os.path.join(run_dir, 'sources.jsonl')
     by_sid = {}
-    for src in read_jsonl(sources_path):
+    for src in read_jsonl_guarded(sources_path, 'renumber-report'):
         by_sid.setdefault(src.get('source_id'), src)
 
     with open(report_path) as f:
@@ -1216,7 +1267,17 @@ def main() -> None:
     p_reg.add_argument('--dir', required=True, help='Run directory containing sources.jsonl')
 
     # assign-display-numbers
-    p_num = sub.add_parser('assign-display-numbers', help='Map stable source IDs to display numbers')
+    p_num = sub.add_parser(
+        'assign-display-numbers', help='Map stable source IDs to display numbers',
+        epilog='Exit codes: 0 map printed and saved; 1 a store line that is '
+               'not valid JSON or not a JSON object, a display_numbers.json '
+               'that is not valid JSON, cannot be read or is not a JSON '
+               'object (nothing is written: the saved numbers cannot be '
+               'kept, so the command refuses rather than number afresh over '
+               'it), or the --cited-order guards (no extraction rows, '
+               'unregistered cited ids, a numbering conflict) -- each one '
+               '{"error": ...} JSON line on stderr; 2 command-line usage '
+               'errors (argparse convention).')
     p_num.add_argument('--dir', required=True, help='Run directory containing sources.jsonl')
     p_num.add_argument('--cited-order', action='store_true',
                        help='Number only the cited sources, in first-citation order '
@@ -1230,7 +1291,14 @@ def main() -> None:
                             'when no report uses them)')
 
     # export-bibliography
-    p_bib = sub.add_parser('export-bibliography', help='Generate bibliography from sources')
+    p_bib = sub.add_parser(
+        'export-bibliography', help='Generate bibliography from sources',
+        epilog='Exit codes: 0 bibliography printed; 1 a store line that is '
+               'not valid JSON or not a JSON object, a source row with no '
+               'source_id, or a display_numbers.json that is not valid '
+               'JSON, cannot be read or is not a JSON object -- each one '
+               '{"error": ...} JSON line on stderr, nothing written; 2 '
+               'command-line usage errors (argparse convention).')
     p_bib.add_argument('--dir', required=True, help='Run directory containing sources.jsonl')
     p_bib.add_argument('--style', default='markdown', choices=['markdown', 'json'])
 
@@ -1239,17 +1307,20 @@ def main() -> None:
                            help='Renumber the report\'s citations in cited order '
                                 '(rewrites [N] markers and the bibliography)',
                            epilog='Exit codes: 0 report renumbered; 1 the report '
-                                  'was not found, no display_numbers.json is '
-                                  'saved, claims.jsonl holds no extraction rows '
-                                  'or cites unregistered sources, the report\'s '
-                                  'bibliography heading is misnamed (rename it '
-                                  'as the error line says) or it has two '
-                                  'source lists (keep one), or the report\'s '
-                                  'markers do not match claims.jsonl (re-run '
-                                  'extract and link) — each reported as one '
-                                  '{"error": ...} JSON line on stderr with '
-                                  'nothing written; 2 command-line usage '
-                                  'errors (argparse convention).')
+                                   'was not found, no display_numbers.json is '
+                                   'saved, the saved display_numbers.json is '
+                                   'not valid JSON, cannot be read or is not '
+                                   'a JSON object, claims.jsonl holds no '
+                                   'extraction rows or cites unregistered '
+                                   'sources, the report\'s bibliography '
+                                   'heading is misnamed (rename it as the '
+                                   'error line says) or it has two source '
+                                   'lists (keep one), or the report\'s '
+                                   'markers do not match claims.jsonl (re-run '
+                                   'extract and link) — each reported as one '
+                                   '{"error": ...} JSON line on stderr with '
+                                   'nothing written; 2 command-line usage '
+                                   'errors (argparse convention).')
     p_ren.add_argument('--dir', required=True, help='Run directory (map and stores)')
     p_ren.add_argument('--report', default=None,
                        help='Path to the report (default: <dir>/report.md)')

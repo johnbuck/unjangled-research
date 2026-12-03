@@ -4,8 +4,9 @@ reads from the theme).
 Checks one or more self-contained themed HTML files, or PowerPoint
 packages (.pptx), against the theme that produced them, generalizing
 the adopted engine's brand checker: palette, fonts, external
-references, motif text safety, and dark-surface rules all come from the
-theme contract (scripts/theme.py), so the same gate serves every theme.
+references, motif text safety, surface polarity and text contrast all
+come from the theme contract (scripts/theme.py), so the same gate serves
+every theme, light or dark.
 
 Usage:
     python3 check_theme.py report.html deck.pptx [more ...] [--theme neutral|path/to/theme]
@@ -37,13 +38,26 @@ ERROR (HTML):
   * text in the motif keep-out: an outer-cell motif polygon intersecting the
     cover text keep-out rectangles (COVER_KEEPOUTS from scripts/motif.py),
     or a <text>/<foreignObject> element inside a motif svg
+  * a text/background pair of the theme's own colour tokens below its WCAG
+    contrast floor (CONTRAST_FLOORS: the pairs the report CSS paints) -
+    `contrast muted on fill is 4.35:1, below the 4.5:1 minimum`; a property
+    of the theme, so it is reported once per run, not per file
 
 WARN (HTML):
   * a hex color outside the theme palette (colors + tints + motif tints/line
     + qa.allowed_colors + #FFFFFF/#000000; 3-digit forms normalized, hex
     inside base64 font/image data ignored)
-  * a dark body/slide/section background (relative luminance < 0.2) when
-    qa.forbid_dark_surfaces is true
+  * a body/slide/section/cover background of the wrong polarity for the
+    theme's qa.mode: relative luminance < 0.2 (a dark surface) under a
+    light theme, > 0.8 (a near-white surface) under a dark theme
+
+Contrast floors (WCAG 2.1), enforced on the theme's colour tokens on every
+run: 4.5:1 - AA for normal-size text - for muted text, links (accent), the
+eyebrow inks (accent_ink, secondary_ink) and button text (surface on
+accent); 7:1 - AAA - for the reading tokens ink and body on surface, fill
+and both tint-1 grounds. No pair gets AA's 3:1 large-text allowance: the
+contract's one type token and fixed px sizes guarantee nothing is large or
+bold.
 
 ERROR (.pptx; slides, masters, layouts, theme parts, and every .rels are
 inspected):
@@ -100,6 +114,49 @@ HEX3 = re.compile(r"#[0-9A-Fa-f]{3}\b(?![0-9A-Fa-f])")
 HEXVAL6 = re.compile(r"^[0-9A-Fa-f]{6}$")
 HYPERLINK_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
 INLINE_TAGS = ("body", "section", "div", "main", "article", "aside", "header", "footer")
+
+# Surface polarity per the theme's qa.mode: under a light theme a surface
+# darker than DARK_LUM is the wrong polarity, under a dark theme one lighter
+# than NEAR_WHITE_LUM is. A sanity check that only WARNs; the contrast
+# ERROR below is the readability rule.
+DARK_LUM = 0.2
+NEAR_WHITE_LUM = 0.8
+
+# Text/ground pairs the report and deck CSS (assets/render/page.css,
+# deck.css, research.css) and the pptx renderer paint, each with the WCAG 2.1
+# contrast ratio it must clear: 7:1 (AAA) for the tokens that carry reading
+# text (ink, body), 4.5:1 (AA, normal-size text) for muted text, links, the
+# eyebrow inks and button text. accent_ink and secondary_ink also carry text
+# on surface itself (the KPI delta line, the deep KPI value, the angle hooks,
+# the care icon), not only on their tints. No pair gets AA's 3:1 large-text
+# allowance: the contract's one type token and fixed px sizes guarantee
+# nothing is large or bold. tests/test_theme.py reads this table too, so the
+# gate and the palette test share one list.
+CONTRAST_FLOORS = (
+    ("ink", "surface", 7),
+    ("ink", "fill", 7),
+    ("body", "surface", 7),
+    ("body", "fill", 7),
+    ("muted", "surface", 4.5),
+    ("muted", "fill", 4.5),
+    ("accent", "surface", 4.5),
+    ("accent", "fill", 4.5),
+    ("accent_ink", "surface", 4.5),
+    ("secondary_ink", "surface", 4.5),
+    ("ink", "accent_tints[0]", 7),
+    ("body", "accent_tints[0]", 7),
+    ("muted", "accent_tints[0]", 4.5),
+    ("accent", "accent_tints[0]", 4.5),
+    ("accent_ink", "accent_tints[0]", 4.5),
+    ("accent_ink", "accent_tints[1]", 4.5),
+    ("ink", "secondary_tints[0]", 7),
+    ("body", "secondary_tints[0]", 7),
+    ("muted", "secondary_tints[0]", 4.5),
+    ("accent", "secondary_tints[0]", 4.5),
+    ("secondary_ink", "secondary_tints[0]", 4.5),
+    ("secondary_ink", "secondary_tints[1]", 4.5),
+    ("surface", "accent", 4.5),
+)
 
 # The renderer's own deck script: render_lib.deck() embeds this file's text
 # verbatim inside <script>...</script>. A script body byte-identical to it is
@@ -190,6 +247,35 @@ def _luminance(hex6):
         c = int(byte, 16) / 255
         return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
     return 0.2126 * lin(hex6[1:3]) + 0.7152 * lin(hex6[3:5]) + 0.0722 * lin(hex6[5:7])
+
+
+def token_color(colors, name):
+    """colors[name], resolving a `key[i]` tint reference."""
+    if "[" in name:
+        key, idx = name[:-1].split("[")
+        return colors[key][int(idx)]
+    return colors[name]
+
+
+def contrast_ratio(fg, bg):
+    """WCAG 2.x contrast ratio of two #RRGGBB colours."""
+    a, b = _luminance(fg), _luminance(bg)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+def theme_contrast_errors(theme):
+    """One ERROR per text/ground pair of the theme's own colour tokens that
+    sits below its floor in CONTRAST_FLOORS, naming the pair, the measured
+    ratio and the minimum. A property of the theme rather than of any one
+    rendered file, so the CLI reports it once per run."""
+    errs = []
+    colors = theme["colors"]
+    for fg, bg, floor in CONTRAST_FLOORS:
+        ratio = contrast_ratio(token_color(colors, fg), token_color(colors, bg))
+        if ratio < floor:
+            errs.append(f"contrast {fg} on {bg} is {ratio:.2f}:1, "
+                        f"below the {floor:g}:1 minimum")
+    return errs
 
 
 def _is_external(url):
@@ -526,33 +612,37 @@ def check_file(path, theme):
         if overlaps:
             errs.append(overlaps[0] + (f" (+{len(overlaps) - 1} more)" if len(overlaps) > 1 else ""))
 
-    if theme["qa"]["forbid_dark_surfaces"]:
-        tokens = _var_tokens(stripped)
+    tokens = _var_tokens(stripped)
+    dark_mode = theme["qa"]["mode"] == "dark"
 
-        def dark_check(value, where):
-            resolved = _resolve(value, tokens)
-            for h in sorted(_hexes_in(resolved)):
-                lum = _luminance(h)
-                if lum < 0.2:
-                    warns.append(f"dark surface {h} on '{where}' (relative luminance {lum:.2f})")
+    def polarity_check(value, where):
+        """WARN on a surface of the wrong polarity for the theme's mode:
+        near-white under a dark theme, dark under a light one."""
+        resolved = _resolve(value, tokens)
+        for h in sorted(_hexes_in(resolved)):
+            lum = _luminance(h)
+            if dark_mode and lum > NEAR_WHITE_LUM:
+                warns.append(f"near-white surface {h} on '{where}' (relative luminance {lum:.2f})")
+            elif not dark_mode and lum < DARK_LUM:
+                warns.append(f"dark surface {h} on '{where}' (relative luminance {lum:.2f})")
 
-        for block in re.findall(r"<style\b[^>]*>(.*?)</style>", stripped, re.S):
-            for rm in re.finditer(r"([^{}]+)\{([^{}]*)\}", block):
-                sel = " ".join(rm.group(1).split())
-                if not (_words(sel) & SURFACE_WORDS):
-                    continue
-                for bm in re.finditer(r"background(?:-color)?\s*:\s*([^;}]+)", rm.group(2)):
-                    dark_check(bm.group(1), sel)
-        for tm in re.finditer(r"<(%s)\b([^>]*)>" % "|".join(INLINE_TAGS), src):
-            attrs = tm.group(2)
-            cm = re.search(r"class\s*=\s*\"([^\"]*)\"", attrs)
-            if not (_words(tm.group(1) + " " + (cm.group(1) if cm else "")) & SURFACE_WORDS):
+    for block in re.findall(r"<style\b[^>]*>(.*?)</style>", stripped, re.S):
+        for rm in re.finditer(r"([^{}]+)\{([^{}]*)\}", block):
+            sel = " ".join(rm.group(1).split())
+            if not (_words(sel) & SURFACE_WORDS):
                 continue
-            sm = re.search(r"\bstyle\s*=\s*\"([^\"]*)\"", attrs)
-            if not sm:
-                continue
-            for bm in re.finditer(r"background(?:-color)?\s*:\s*([^;\"]+)", sm.group(1)):
-                dark_check(bm.group(1), f"<{tm.group(1)}> inline style")
+            for bm in re.finditer(r"background(?:-color)?\s*:\s*([^;}]+)", rm.group(2)):
+                polarity_check(bm.group(1), sel)
+    for tm in re.finditer(r"<(%s)\b([^>]*)>" % "|".join(INLINE_TAGS), src):
+        attrs = tm.group(2)
+        cm = re.search(r"class\s*=\s*\"([^\"]*)\"", attrs)
+        if not (_words(tm.group(1) + " " + (cm.group(1) if cm else "")) & SURFACE_WORDS):
+            continue
+        sm = re.search(r"\bstyle\s*=\s*\"([^\"]*)\"", attrs)
+        if not sm:
+            continue
+        for bm in re.finditer(r"background(?:-color)?\s*:\s*([^;\"]+)", sm.group(1)):
+            polarity_check(bm.group(1), f"<{tm.group(1)}> inline style")
 
     return _uniq(errs), _uniq(warns)
 
@@ -563,6 +653,17 @@ def main(argv=None):
                     "and PowerPoint output.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
+Rules that read the theme's qa.mode and colour tokens:
+  surface polarity (WARN): a body/slide/section/cover background of the
+    wrong polarity for the declared mode - relative luminance < 0.2 under
+    qa.mode "light", > 0.8 under qa.mode "dark"
+  text contrast (ERROR, once per run, from the theme's own tokens):
+    ink and body text >= 7:1 (WCAG AAA) on surface, fill and both tint-1
+    grounds; muted text, links (accent), the eyebrow inks and button text
+    (surface on accent) >= 4.5:1 (WCAG AA, normal-size text) on the grounds
+    they sit on. No pair gets the 3:1 large-text allowance: the contract's
+    fixed type sizes guarantee nothing is large or bold.
+
 Exit codes:
   0  no errors (warnings do not fail)
   1  any theme-QA error found
@@ -579,8 +680,12 @@ Exit codes:
     except ValueError as exc:
         print(f"cannot load theme {args.theme!r}: {exc}", file=sys.stderr)
         return 2
+    theme_errors = theme_contrast_errors(theme)
+    for message in theme_errors:
+        print(f"ERROR: theme '{theme['name']}': {message}")
+    print(f"checked theme '{theme['name']}': {len(theme_errors)} error(s), 0 warning(s)")
     files = list(dict.fromkeys(args.files))
-    total_errors = total_warnings = 0
+    total_errors, total_warnings = len(theme_errors), 0
     for path in files:
         errs, warns = check_file(path, theme)
         for message in errs:

@@ -1,6 +1,7 @@
 """Render model builder: every fixture yields a schema-valid model whose
 key_stats are verbatim report numbers, the bibliography stays out of
 sections, and a contested manifest yields facets with two sides each."""
+import glob
 import json
 import os
 import re
@@ -13,18 +14,30 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
 
 from build_render_model import (  # noqa: E402
+    ADVERB_WORDS,
+    CAPTION_MAX_WORDS,
     CONNECTOR_WORDS,
+    EVIDENCE_MARKER_RE,
+    MEASURE_UNITS,
+    NUMBER_WORDS,
+    _BIB_LINK_RE,
+    _BIB_RULE_RE,
+    _clean_sentence,
+    _is_verb,
     _stat_label,
+    _unit_words,
+    bib_note_text,
     build_model,
     build_bibliography,
     build_sources,
     parse_report,
     sentences,
+    strip_evidence_markers,
     strip_md,
 )
 
 from schema_validator import schema_errors  # noqa: E402
-from bibliography import split_bibliography  # noqa: E402
+from bibliography import parse_entries, split_bibliography  # noqa: E402
 
 FORMATS_DIR = os.path.join(HERE, "fixtures", "formats")
 CONTESTED_DIR = os.path.join(HERE, "fixtures", "contested")
@@ -47,6 +60,13 @@ MODEL_KEYS = [
     "title", "subtitle", "date", "format", "executive_summary", "key_stats",
     "sections", "findings", "contested_facets", "sources",
 ]
+
+KPI_CAPTION_REPORT = os.path.join(RENDER_DIR, "kpi_caption_report.md")
+LONG_REPORT = os.path.join(HERE, "fixtures", "print", "long_report.md")
+# Every fixture report: the never-a-clause sweep runs over each one that
+# yields key stats (E6-R1), whichever folder it sits in.
+STAT_FIXTURES = sorted(glob.glob(
+    os.path.join(HERE, "fixtures", "**", "*.md"), recursive=True))
 
 
 def validate_model(model):
@@ -276,6 +296,224 @@ def test_key_stats_skip_methodology_and_criteria():
         values = [s["value"] for s in model["key_stats"]]
         for banned in ("10 peer-reviewed sources", "3 independent sources", "300 stars"):
             assert banned not in values, (path, banned, values)
+
+
+def _stat_labels(path):
+    return {s["value"]: s["label"] for s in build(path)["key_stats"]}
+
+
+def test_kpi_caption_fixture_oct11_pins():
+    """E6-R1 on the Oct 11 sentences (kpi_caption_report.md): 2,000
+    courts, 31 targets, $5 and 136,561 characters get no caption and so
+    no tile; "403 challenge pages" is captioned by its own count noun's
+    words, never by the clause before it ("posing as Chrome, Firefox,
+    and Safari all drew"); "$1.01" by the noun phrase it attaches to
+    through "from"; "5 requests" shows the count noun's words counting
+    toward the 3-word minimum."""
+    assert build(KPI_CAPTION_REPORT)["format"] == "comparison"
+    labels = _stat_labels(KPI_CAPTION_REPORT)
+    for dropped in ("2,000 courts", "31 targets", "$5", "136,561 characters"):
+        assert dropped not in labels, (dropped, labels)
+    assert labels["403 challenge pages"] == "challenge pages from Justia", labels
+    assert labels["$1.01"] == "Zyte's browser-rendered pay-as-you-go price", labels
+    assert labels["5 requests"] == "requests per minute", labels
+    joined = " ".join(labels.values()).lower()
+    assert "posing" not in joined and "drew" not in joined, labels
+
+
+def test_kpi_caption_fixture_discovery_catalog_stars():
+    """E6-R1 on discovery_catalog.md: "48,000 stars" is captioned by its
+    own noun phrase ("stars on GitHub"), no longer by the clause before
+    it ("Joplin leads on every signal"); "9,200 stars" stays dropped."""
+    labels = _stat_labels(os.path.join(FORMATS_DIR, "discovery_catalog.md"))
+    assert labels["48,000 stars"] == "stars on GitHub", labels
+    assert "9,200 stars" not in labels, labels
+
+
+def test_kpi_caption_fixture_long_report():
+    """E6-R1 on print/long_report.md: "Median project payback" captions
+    7.1 years (the subject of "sits", the trailing adverb dropped); the
+    three other clause captions built at 7e24f72 are each a noun phrase
+    or no caption; the two noun-phrase captions of that commit are
+    unchanged; at least 3 key stats remain. "19 months" is a duration,
+    so its Executive Summary sentence ("queues stretch 19 months on
+    median") gives no caption, never "months on median"; the Key
+    Findings sentence captions it with the subject of "reached"."""
+    labels = _stat_labels(LONG_REPORT)
+    assert labels["7.1 years"] == "Median project payback", labels
+    assert labels["214 percent"] == (
+        "Connected microgrid capacity across the eleven study regions"), labels
+    assert labels["19 months"] == "median queue interval", labels
+    assert "months on median" not in labels.values(), labels
+    assert "96 percent" not in labels, labels
+    assert labels["4,831 dispatch decisions"] == (
+        "dispatch decisions across the study window"), labels
+    assert labels["47 islanding events"] == (
+        "islanding events longer than four hours"), labels
+    assert len(labels) >= 3, labels
+
+
+def test_stat_captions_are_never_clauses():
+    """E6-R1 rules 3 and 4 on every fixture that yields key stats, with
+    the standing rules: a caption is a contiguous 3–8-word run that never
+    opens or closes on a connector, holds no clause punctuation and no
+    verb form anywhere (a link's URL, kept by E2-R3, is not clause
+    punctuation), does not open on a number word or on a measure unit,
+    and neither opens nor closes on an adverb. The sweep must reach every
+    fixture that carries a tile, or it proves nothing."""
+    tiled = set()
+    for path in STAT_FIXTURES:
+        for stat in build(path)["key_stats"]:
+            tiled.add(os.path.relpath(path, HERE))
+            caption = stat["label"]
+            words = caption.split()
+            assert 3 <= len(words) <= CAPTION_MAX_WORDS, (path, stat)
+            assert _edge_word(words[0]) not in CONNECTOR_WORDS, (path, stat)
+            assert _edge_word(words[-1]) not in CONNECTOR_WORDS, (path, stat)
+            prose = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S*", "", caption)
+            assert not re.search(r"[,;:…—–]", prose), (path, stat)
+            assert not any(_is_verb(w) for w in words), (path, stat)
+            assert _edge_word(words[0]) not in NUMBER_WORDS, (path, stat)
+            assert _edge_word(words[0]) not in MEASURE_UNITS, (path, stat)
+            assert _edge_word(words[0]) not in ADVERB_WORDS, (path, stat)
+            assert _edge_word(words[-1]) not in ADVERB_WORDS, (path, stat)
+            assert not re.search(r"\.\s", caption), (path, stat)
+    assert {
+        os.path.relpath(KPI_CAPTION_REPORT, HERE),
+        os.path.relpath(LONG_REPORT, HERE),
+        os.path.join("fixtures", "formats", "discovery_catalog.md"),
+        os.path.join("fixtures", "render", "link_fidelity_report.md"),
+    } <= tiled, sorted(tiled)
+    assert len(STAT_FIXTURES) > len(CASES), len(STAT_FIXTURES)
+
+
+def test_stat_label_requires_an_attachment():
+    """E6-R1 rule 2: with no preposition, quantity modifier or verb for
+    the value to attach to, nothing is built from before it; and rule 4:
+    a candidate that opens on a number word is rejected."""
+    assert _stat_label(
+        "Joplin leads on every signal: 48,000 stars.", "48,000 stars") is None
+    assert _stat_label(
+        "Coverage is over nine million decisions from more than 2,000 courts.",
+        "2,000 courts") is None
+    assert _stat_label(
+        "An independent residential-IP benchmark tested seven stealth tools "
+        "on 31 targets.", "31 targets") is None
+    assert _stat_label(
+        "Zyte bundles residential proxies and rendering into one API and "
+        "comes with $5 of free credit (Zyte pricing).", "$5") is None
+
+
+def test_stat_label_verb_forms():
+    """Rule 3's verb list is matched by lemma and inflection — the forms
+    the 2026-12-01 review found missing are verbs — while a hyphenated
+    compound is never a verb, the nouns a caption is made of stay nouns,
+    and a form that is also a common noun or adjective of report prose
+    is not generated at all."""
+    for form in ("come", "comes", "came", "coming", "draw", "drew", "drawn",
+                 "grow", "grew", "grown", "sit", "sits", "sat", "run", "runs",
+                 "ran", "running", "test", "tests", "tested", "testing",
+                 "lead", "leads", "led", "leading", "tracked,"):
+        assert _is_verb(form), form
+    for word in ("browser-rendered", "pay-as-you-go", "support", "study",
+                 "project", "launch", "connected", "Zyte's", "pricing).",
+                 "finding", "readings", "writing", "hearing", "teaching",
+                 "selling", "missing", "warning", "known", "analyses"):
+        assert not _is_verb(word), word
+
+
+def test_stat_label_subject_of_the_verb():
+    """Rule 1's verb case: a value that complements a verb is captioned
+    by the verb's subject — auxiliaries and trailing adverbs dropped, the
+    subject's own prepositional phrases kept."""
+    payback = ("Median project payback now sits at 7.1 years, down from "
+               "11.8 years in the 2021 cohort, although the spread between "
+               "decile projects remains wide [4].")
+    assert _stat_label(payback, "7.1 years") == "Median project payback"
+    growth = ("Connected microgrid capacity across the eleven study regions "
+              "grew 214 percent between 2021 and 2026, driven by "
+              "storm-hardening mandates [1].")
+    assert _stat_label(growth, "214 percent") == (
+        "Connected microgrid capacity across the eleven study regions")
+    assert _stat_label(
+        "Connected microgrid capacity has grown 214 percent since 2021.",
+        "214 percent") == "Connected microgrid capacity"
+    for join in ("and", "or"):
+        assert _stat_label(
+            "Zyte bundles residential proxies and rendering into one API "
+            f"{join} comes with $5 of free credit (Zyte pricing).",
+            "$5") is None, join
+
+
+def test_stat_label_measure_units_are_not_count_nouns():
+    """Rule 1: a duration is a value that measures, not one that counts,
+    so it has no own noun phrase and is captioned from the noun phrase
+    before it. "19 months on median" never captions 19 months ("months
+    on median" named nothing counted); the Key Findings sentence does.
+    A measure value takes the noun phrase after a leading "of" only: any
+    other preposition opens an adverbial that names nothing it measures."""
+    for unit in ("months", "years", "weeks", "days", "hours", "minutes",
+                 "seconds", "points", "degrees"):
+        assert unit in MEASURE_UNITS, unit
+        assert _unit_words(f"19 {unit}") == [], unit
+    stretch = ("The residual risk concentrates in interconnection: queues "
+               "stretch 19 months on median, and three of the eleven "
+               "regions account for most of that delay [14].")
+    assert _stat_label(stretch, "19 months") is None
+    assert _stat_label("Queues stretch 19 months on median.", "19 months") is None
+    assert _stat_label("Temperatures rose by 5 degrees on average.",
+                       "5 degrees") is None
+    assert _stat_label("Scores rose 5 points on the index.", "5 points") is None
+    assert _stat_label("Revenue grew 30 percent across its enterprise "
+                       "business units.", "30 percent") is None
+    assert _stat_label(
+        "The median queue interval reached 19 months, with the longest "
+        "regional median at 41 months [14].", "19 months") == (
+        "median queue interval")
+    assert _stat_label("Coverage reached 96 percent of critical-load hours "
+                       "in the region.", "96 percent") == (
+        "critical-load hours in the region")
+    assert _stat_label("The library holds 2,000 courts of case law.",
+                       "2,000 courts") == "courts of case law"
+    assert _stat_label(
+        "Median project payback now sits at 7.1 years, down from 11.8 years "
+        "in the 2021 cohort [4].", "7.1 years") == "Median project payback"
+
+
+def test_stat_label_rejects_a_cut_noun_phrase():
+    """A caption is the whole noun phrase or nothing: a walk back that the
+    8-word cap cuts short is the tail of a longer phrase, whose head lies
+    before it, and a full stop ends the walk even where the sentence
+    splitter missed it (a headline closed in bold markers)."""
+    assert _stat_label("Median payback period for projects of this type in "
+                       "the sample sat at 7 years.", "7 years") is None
+    assert _stat_label("The total installed capacity of the sample systems "
+                       "of a particular type reached 20 percent.",
+                       "20 percent") is None
+    assert _stat_label("Capacity for systems in colder climates of the far "
+                       "north grew 20 percent.", "20 percent") is None
+    assert _stat_label("Total connected microgrid capacity across all of the "
+                       "study regions grew 214 percent.", "214 percent") is None
+    # eight words, or eight plus an article the edge trim drops: the whole
+    # phrase, kept
+    assert _stat_label("Connected microgrid capacity across the eleven study "
+                       "regions grew 214 percent.", "214 percent") == (
+        "Connected microgrid capacity across the eleven study regions")
+    assert _stat_label("The connected microgrid capacity across the eleven "
+                       "study regions grew 214 percent.", "214 percent") == (
+        "connected microgrid capacity across the eleven study regions")
+    # the splitter keeps "**Headline.** Body" as one sentence
+    headline = ("**Interconnection has become the schedule driver.** The "
+                "median queue interval reached 19 months, with the longest "
+                "regional median at 41 months [14].")
+    assert _stat_label(headline, "19 months") == "median queue interval"
+    report = (
+        "# Title\n\n## Summary\n\nNothing qualitative.\n\n"
+        "## Key Findings\n\n" + headline + "\n\n"
+        "## Bibliography\n\n[1] A (2024). Some publisher. J.\n"
+    )
+    labels = [s["label"] for s in build_model(report)["key_stats"]]
+    assert labels == ["median queue interval"], labels
 
 
 def test_bibliography_excluded_from_sections():
@@ -1040,6 +1278,10 @@ def test_fixture_bibliographies_carry_authors_and_year():
         ("render/bibliography_rule_report.md", 3),  # '(n.d.)': no author
         ("render/bibliography_rule_report.md", 7),  # the Glossary link row
     ]
+    # the six link rows of the Oct 11-shaped caption fixture
+    expected += [("render/kpi_caption_report.md", n) for n in range(1, 7)]
+    # the three link rows of the legacy fixture (its file:// line is a note)
+    expected += [("render/legacy_report.md", n) for n in (2, 3, 4)]
     assert sorted(null_rows) == sorted(expected), null_rows
 
 
@@ -1050,8 +1292,8 @@ def test_report_renders_bib_notes_unnumbered():
     model = build(BIB_RULE_REPORT)
     html = render_report(model)
     bib = html[html.index('id="refs"'):]
-    assert '<p class="rf-ref-note">All URLs verified March 2026.</p>' in bib
-    assert '<p class="rf-ref-note">Primary sources</p>' in bib
+    assert '<p class="rf-ref-note rf-fine">All URLs verified March 2026.</p>' in bib
+    assert '<p class="rf-ref-note rf-fine">Primary sources</p>' in bib
     assert bib.index('id="ref-6"') < bib.index("All URLs verified") \
         < bib.index("Primary sources") < bib.index('id="ref-7"')
     assert re.findall(r'id="ref-(\d+)"', bib) == [str(n) for n in range(1, 8)]
@@ -1107,6 +1349,255 @@ def test_link_fidelity_fixture_keeps_urls_in_plain_text_paths():
     assert "(https://example.com/registry)" in labels
     assert "](http" not in bodies and "](https" not in bodies
     assert "](javascript" not in summary + bodies
+
+
+LEGACY_REPORT = os.path.join(RENDER_DIR, "legacy_report.md")
+# The fixture's local-file link target: text on the page, never an href.
+FILE_LOG_URL = "file:///srv/research/runs/demo/bench-log.txt"
+
+
+def _model_text(model):
+    return json.dumps(model, ensure_ascii=False)
+
+
+def test_evidence_markers_dropped_from_the_whole_model():
+    """E6-R2 rule 1: a report with legacy '[E:…]' markers builds a model
+    with no '[E:' text anywhere — the summary, the body, list items, table
+    cells, findings and captions alike — while '[N]' citations, links and
+    every authored word survive. '(test log [E:…] [E:…]).' reads '(test
+    log).': one space, no orphaned bracket (fails on 2920121, where the
+    markers reached the page)."""
+    model = build(LEGACY_REPORT)
+    assert "[E:" not in _model_text(model)
+    assert not validate_model(model)
+    summary = " ".join(model["executive_summary"])
+    assert ("Every host exits through one VPN address "
+            "(exit record (https://example.com/exit)).") in summary, summary
+    assert "more than 2,000 courts. Hands-on tests" in summary, summary
+    assert f"this run's test log ({FILE_LOG_URL})" in summary
+    assert "  " not in summary
+    html = " ".join(s["html"] for s in model["sections"])
+    flat = re.sub(r"\s+", " ", html)
+    assert ("<td>Yes, no wall on the API</td> "
+            "<td>Yes, pages passed in testing</td>") in flat, flat
+    assert "<td>Free account [1]</td> <td>Free, self-hosted</td>" in flat, flat
+    assert '(test log; <a href="https://example.com/curl-cffi">curl_cffi</a>).' \
+        in html, html
+    assert "<li>It returned full pages, including Roe v. Wade at 136,561 " \
+        "characters (test log).</li>" in html, html
+    bodies = " ".join(f["headline"] + " " + f["body"] for f in model["findings"])
+    assert "(FLP announcement (https://example.com/flp))." in bodies, bodies
+    assert "136,561 characters (test log)." in bodies, bodies
+    assert "[E:" not in bodies
+    assert "[E:" not in " ".join(s["label"] for s in model["key_stats"])
+    assert model["findings"][0]["refs"] == [1]
+    # the caption fixture (story 6.1) is the other marker-bearing report
+    assert "[E:" not in _model_text(build(KPI_CAPTION_REPORT))
+
+
+def test_strip_evidence_markers_rule():
+    """E6-R2 rules 1 and 2: the marker and the whitespace before it go
+    together; a text with no marker comes back unchanged; the pattern is
+    the one _clean_sentence always used, now one shared constant."""
+    assert EVIDENCE_MARKER_RE.pattern == r"\s*\[E:[^\]]*\]"
+    assert strip_evidence_markers("a [E:abc] b") == "a b"
+    assert strip_evidence_markers("(test log [E:1a] [E:2b]).") == "(test log)."
+    assert strip_evidence_markers("courts[E:x]. Next") == "courts. Next"
+    assert strip_evidence_markers("[E:a]\n[E:b]") == ""
+    assert strip_evidence_markers("No markers here [1] or [2, 3].") == \
+        "No markers here [1] or [2, 3]."
+    assert strip_evidence_markers("") == ""
+    # a marker that opens a hard-wrapped line takes the break with it
+    assert strip_evidence_markers("courts\n[E:x]. Anti-bot") == "courts. Anti-bot"
+    assert strip_evidence_markers("courts [E:x]\n\n## Next") == "courts\n\n## Next"
+    for path in STAT_FIXTURES:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        if "[E:" not in text:
+            assert strip_evidence_markers(text) == text, path
+    # _clean_sentence shares the constant: the same marker-free text
+    sent = "Pages came back (test log [E:1a] [E:2b]) with 403 challenge pages."
+    assert _clean_sentence(sent) == strip_evidence_markers(strip_md(sent))
+
+
+def test_evidence_markers_in_code_are_authored_text():
+    """E6-R2 rule 1 strips markers from prose only. A marker an author
+    quotes in a code span or a fenced block — a report about this skill
+    documenting the '[E:...]' tag — is authored text: it stays in the
+    model and on the page, while a marker in the same sentence's prose
+    still goes. Code is what bibliography.mask_code blanks, the rule '[N]'
+    citations follow; a marker written straight after a code span still
+    goes and the span stays whole. The first build of this story stripped
+    textually, so the quoted marker was deleted — and the gate, stripping
+    its markdown the same way, could not see the loss."""
+    # the rule alone
+    quoted = "Reports once carried `[E:...]` tags in prose."
+    assert strip_evidence_markers(quoted) == quoted
+    assert strip_evidence_markers("A ``[E:abc]`` double tick.") == \
+        "A ``[E:abc]`` double tick."
+    fenced = "Before [E:1].\n\n```\n[E:2] inside a fence\n```\n\nAfter [E:3]."
+    assert strip_evidence_markers(fenced) == \
+        "Before.\n\n```\n[E:2] inside a fence\n```\n\nAfter."
+    assert strip_evidence_markers("`code`[E:abc] more") == "`code` more"
+    assert strip_evidence_markers("`a ` [E:x]") == "`a `"
+    assert strip_evidence_markers("see `log` [E:abc].") == "see `log`."
+    assert strip_evidence_markers(quoted[:-1] + " [E:def].") == quoted
+    # through the builder: the summary (plain text), a table cell and a
+    # fenced block keep the quoted marker; nothing else keeps one
+    text = (
+        "# Tagging\n\n"
+        "## Overview\n\n"
+        "Reports once carried `[E:0f3a9c2d41b7e586]` tags in prose [1].\n\n"
+        "## Detail\n\n"
+        "| Shape | Text |\n|---|---|\n"
+        "| quoted | `[E:abc]` |\n"
+        "| in prose | gone [E:def] |\n\n"
+        "A fenced sample:\n\n```\n[E:9a4b6c0e2f8d1573]\n```\n\n"
+        "## Sources\n\n[1] A (2026). \"T\". https://example.com/a\n"
+    )
+    model = build_model(text)
+    assert not validate_model(model)
+    summary = " ".join(model["executive_summary"])
+    assert "Reports once carried [E:0f3a9c2d41b7e586] tags in prose" in summary, summary
+    html = " ".join(s["html"] for s in model["sections"])
+    assert "<code>[E:0f3a9c2d41b7e586]</code> tags in prose" in html, html
+    assert "<td><code>[E:abc]</code></td>" in html, html
+    assert "<td>gone</td>" in html, html
+    assert "[E:9a4b6c0e2f8d1573]" in html, html
+    assert re.findall(r"\[E:[^\]]*\]", html) == [
+        "[E:0f3a9c2d41b7e586]", "[E:abc]", "[E:9a4b6c0e2f8d1573]"], html
+    # and through the renderer: the Overview line shows through the
+    # summary (plain text, so the quoted marker reads as written) and the
+    # table cell as code
+    from render_report import render_report
+    page = render_report(model)
+    assert "Reports once carried [E:0f3a9c2d41b7e586] tags in prose" in page
+    assert "<td><code>[E:abc]</code></td>" in page
+    assert "[E:def]" not in page
+
+
+def test_file_link_line_is_an_unnumbered_sources_note():
+    """E6-R2 rule 3: a Sources line that is neither a numbered entry nor an
+    https link entry is an unnumbered note in reader-facing text — the
+    list marker dropped, the markdown link reduced to 'text (URL)', the
+    same reduction the converter applies to a non-https prose link. The
+    note keeps its place after the rows before it and never takes a
+    number; numbered entries, https link entries and plain notes are as
+    today (fails on 2920121, where the note held the raw markdown)."""
+    model = build(LEGACY_REPORT)
+    sources, notes = model["sources"], model["bib_notes"]
+    assert [(s["n"], s["title"], s["url"]) for s in sources] == [
+        (1, "REST API overview", "https://example.com/overview"),
+        (2, "FLP announcement", "https://example.com/flp"),
+        (3, "curl_cffi", "https://example.com/curl-cffi"),
+        (4, "Scrapling README", "https://example.com/scrapling"),
+    ]
+    assert (sources[0]["authors"], sources[0]["year"]) == ("CourtListener", "2026")
+    assert notes == [
+        {"text": "Primary sources", "after": 1},
+        {"text": f"this run's test log ({FILE_LOG_URL})", "after": 3},
+        {"text": "All URLs verified March 2026.", "after": 4},
+    ]
+    assert "](" not in _model_text(notes)
+    assert "file:" not in _model_text(sources)
+    assert all("n" not in note for note in notes)
+
+
+def test_bib_note_text_rule():
+    """bib_note_text is the builder's plain-text rule on one Sources line:
+    heading hashes and any list marker off, then strip_md. A link of any
+    scheme keeps its URL beside its text; a plain note is its own text.
+    Across every fixture, the plain notes and '###' labels read exactly as
+    they did under the old rule, and the one line the rule rewrites is the
+    legacy fixture's file:// link line."""
+    assert bib_note_text(f"- [this run's test log]({FILE_LOG_URL})") == \
+        f"this run's test log ({FILE_LOG_URL})"
+    assert bib_note_text("[bare line](file:///srv/research/runs/demo/notes.txt)") \
+        == "bare line (file:///srv/research/runs/demo/notes.txt)"
+    assert bib_note_text("* [mail the team](mailto:team@example.com)") == \
+        "mail the team (mailto:team@example.com)"
+    assert bib_note_text("1. [mirror](ftp://example.com/mirror)") == \
+        "mirror (ftp://example.com/mirror)"
+    assert bib_note_text("### Primary sources") == "Primary sources"
+    assert bib_note_text("All URLs verified March 2026.") == \
+        "All URLs verified March 2026."
+    assert bib_note_text("**Bold** and *italic* `code`") == "Bold and italic code"
+    assert bib_note_text("A  spaced   note") == "A spaced note"
+    assert bib_note_text("` `") == "` `"  # a line the rule empties keeps its text
+    sources, notes = build_bibliography(
+        '[1] A (2024). "S". https://e.com/a\n'
+        "- [web](https://e.com/w)\n"
+        f"- [local]({FILE_LOG_URL})\n"
+        '[2] B (2025). "T". Press.\n'
+        "- [web2](https://e.com/w2)\n"
+    )
+    # document order: [1], web (3), the note, [2], web2 (4) — the note sits
+    # after the two rows before it and the link entries number past the
+    # highest [N]
+    assert [(s["n"], s["title"]) for s in sources] == [
+        (1, "S"), (3, "web"), (2, "T"), (4, "web2")]
+    assert notes == [{"text": f"local ({FILE_LOG_URL})", "after": 2}]
+    # across every fixture: a plain note or '###' label reads exactly as it
+    # did under the old rule (heading hashes off, nothing else) — the seven
+    # lines that existed before this story plus the legacy fixture's own
+    # two — and the one line the rule rewrites is that fixture's file://
+    # link line
+    old_rule = re.compile(r"^#{1,6}\s+")
+    plain = rewritten = 0
+    for path in STAT_FIXTURES:
+        with open(path, encoding="utf-8") as f:
+            _, section = split_bibliography(f.read())
+        for raw in (section or "").splitlines():
+            s = raw.strip()
+            if (not s or _BIB_RULE_RE.fullmatch(s) or parse_entries(s)
+                    or _BIB_LINK_RE.match(s)):
+                continue
+            if bib_note_text(s) == old_rule.sub("", s):
+                plain += 1
+            else:
+                assert (path, s) == (
+                    LEGACY_REPORT, f"- [this run's test log]({FILE_LOG_URL})"), (path, s)
+                rewritten += 1
+    assert (plain, rewritten) == (9, 1)
+
+
+def test_legacy_fixture_renders_clean():
+    """render_report on the legacy model: no '[E:' text; the file:// link
+    line is a note paragraph of reader-facing text between the row it
+    follows and the next row, the Sources section holds no raw '](' and
+    the page holds no anchor to the local file; the plain notes render as
+    today (E6-R2 rules 1 and 3)."""
+    from render_report import render_report
+    html = render_report(build(LEGACY_REPORT))
+    assert "[E:" not in html
+    assert 'href="file:' not in html
+    note = f'<p class="rf-ref-note rf-fine">this run&#x27;s test log ({FILE_LOG_URL})</p>'
+    assert html.count(note) == 1
+    bib = html[html.index('id="refs"'):]
+    assert "](" not in bib
+    assert bib.index('id="ref-3"') < bib.index(note) < bib.index('id="ref-4"')
+    assert '<p class="rf-ref-note rf-fine">Primary sources</p>' in bib
+    assert '<p class="rf-ref-note rf-fine">All URLs verified March 2026.</p>' in bib
+    assert re.findall(r'id="ref-(\d+)"', bib) == ["1", "2", "3", "4"]
+    assert "[5]" not in bib
+
+
+def test_bib_note_wears_the_page_fine_print_style():
+    """A Sources note is styled: it carries rf-fine, page.css's own small
+    muted note style, beside its rf-ref-note hook, so it no longer reads
+    larger than the 14px source rows around it (the Oct 11 render showed
+    the unstyled 16px paragraph among the rows). page.css is not edited
+    for this: the style it already defines is used, and this pins that
+    the class the renderer writes is one the page CSS defines."""
+    from render_report import render_report
+    with open(os.path.join(HERE, "..", "assets", "render", "page.css"),
+              encoding="utf-8") as f:
+        css = f.read()
+    assert ".rf-fine{font-size:13px;color:var(--rf-muted);line-height:1.4}" in css
+    html = render_report(build(LEGACY_REPORT))
+    notes = re.findall(r'<p class="([^"]+)">[^<]*</p>', html[html.index('id="refs"'):])
+    assert notes and all(c == "rf-ref-note rf-fine" for c in notes), notes
+    assert html.count('<p class="rf-ref-note">') == 0
 
 
 def _run_cli(args):
@@ -1184,6 +1675,15 @@ if __name__ == "__main__":
     test_stat_label_strips_edge_punctuation_and_parenthetical()
     test_stat_dropped_when_no_clean_caption()
     test_key_stats_skip_methodology_and_criteria()
+    test_kpi_caption_fixture_oct11_pins()
+    test_kpi_caption_fixture_discovery_catalog_stars()
+    test_kpi_caption_fixture_long_report()
+    test_stat_captions_are_never_clauses()
+    test_stat_label_requires_an_attachment()
+    test_stat_label_verb_forms()
+    test_stat_label_subject_of_the_verb()
+    test_stat_label_measure_units_are_not_count_nouns()
+    test_stat_label_rejects_a_cut_noun_phrase()
     test_bibliography_excluded_from_sections()
     test_findings_extracted()
     test_contested_facets_from_manifest()
@@ -1226,7 +1726,14 @@ if __name__ == "__main__":
     test_bibliography_rule_fixture_model_passes_schema()
     test_strip_md_keeps_link_urls_every_scheme()
     test_link_fidelity_fixture_keeps_urls_in_plain_text_paths()
+    test_evidence_markers_dropped_from_the_whole_model()
+    test_strip_evidence_markers_rule()
+    test_evidence_markers_in_code_are_authored_text()
+    test_file_link_line_is_an_unnumbered_sources_note()
+    test_bib_note_text_rule()
+    test_legacy_fixture_renders_clean()
+    test_bib_note_wears_the_page_fine_print_style()
     test_cli_manifest_not_valid_json_is_one_error_line()
     test_cli_manifest_non_object_is_one_error_line()
     test_cli_manifest_not_utf8_is_one_error_line()
-    print("all 59 render-model tests ran and passed")
+    print("all 75 render-model tests ran and passed")

@@ -15,6 +15,12 @@ CLI subcommands:
   list         List evidence rows, optionally filtered by source_id
   export       Export evidence as JSON array
 
+Every store read goes through the shared line-numbered reader (epic 6
+story 3, E6-R3): a sources.jsonl or evidence.jsonl line that is not
+valid JSON or not a JSON object is one {"error": ...} line on stderr
+naming the file and its 1-based line number, exit 1, with nothing
+written -- never a traceback.
+
 Evidence identity:
   evidence_id = sha256(source_id + normalized_quote + locator)[:16]
 
@@ -41,12 +47,13 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 from jsonl_helpers import (  # noqa: E402
+    StoreLineError,
     append_jsonl,
     fail_json as _fail,
     json_type_name,
     parse_json_arg,
-    read_jsonl,
     read_jsonl_guarded,
+    read_jsonl_objects,
     require_run_dir,
 )
 
@@ -146,16 +153,26 @@ def cmd_add(args: argparse.Namespace) -> None:
     sources_path = os.path.join(args.dir, 'sources.jsonl')
     # One {"error": ...} line naming the fault and the repair, with no
     # Python exception wording (OB 2.7 review's nit: the old line leaked
-    # "'list' object has no attribute 'get'").
+    # "'list' object has no attribute 'get'"). A damaged line is named by
+    # its 1-based line number and what is wrong with it; an unparsable
+    # one is "not valid JSON Lines" without the parser's wording. A
+    # missing sources.jsonl reads as empty, so the source_id check below
+    # reports it as not registered.
     try:
-        source_rows = read_jsonl(sources_path)
+        source_rows = read_jsonl_objects(sources_path)
+    except FileNotFoundError:
+        source_rows = []
     except OSError as exc:
         _fail(f'{sources_path} could not be read ({exc.strerror or exc}); '
               'fix the file or re-create the run, then run add again')
+    except StoreLineError as exc:
+        reason = exc.reason
+        if reason.startswith('is not valid JSON Lines'):
+            reason = 'is not valid JSON Lines'
+        _fail(f'sources.jsonl is malformed (line {exc.line} {reason}), '
+              'cannot check source_id; fix the file or re-create the run, '
+              'then run add again')
     except ValueError:
-        _fail('sources.jsonl is malformed, cannot check source_id; fix '
-              'the file or re-create the run, then run add again')
-    if not all(isinstance(row, dict) for row in source_rows):
         _fail('sources.jsonl is malformed, cannot check source_id; fix '
               'the file or re-create the run, then run add again')
     registered = {row.get('source_id') for row in source_rows}
@@ -203,7 +220,7 @@ def cmd_add(args: argparse.Namespace) -> None:
 def cmd_list(args: argparse.Namespace) -> None:
     """List evidence rows, optionally filtered."""
     evidence_path = os.path.join(args.dir, 'evidence.jsonl')
-    rows = read_jsonl(evidence_path)
+    rows = read_jsonl_guarded(evidence_path, 'list')
 
     if args.source_id:
         rows = [r for r in rows if r.get('source_id') == args.source_id]
@@ -226,7 +243,7 @@ def cmd_list(args: argparse.Namespace) -> None:
 def cmd_export(args: argparse.Namespace) -> None:
     """Export all evidence as JSON array."""
     evidence_path = os.path.join(args.dir, 'evidence.jsonl')
-    rows = read_jsonl(evidence_path)
+    rows = read_jsonl_guarded(evidence_path, 'export')
 
     # Deduplicate
     seen = set()
@@ -252,13 +269,15 @@ def main() -> None:
         epilog=(
             'Exit codes:\n'
             '  0  success (init, add, list, export)\n'
-            '  1  input error in add, reported as one {"error": ...} JSON\n'
-            '     line on stderr: --json not valid JSON, not an object or\n'
-            '     not UTF-8 text, a required field missing or not a\n'
-            '     string, an unknown evidence_type, a source_id not\n'
+            '  1  input error, reported as one {"error": ...} JSON\n'
+            '     line on stderr: in add, --json not valid JSON, not an\n'
+            '     object or not UTF-8 text, a required field missing or\n'
+            '     not a string, an unknown evidence_type, a source_id not\n'
             '     registered in sources.jsonl, sources.jsonl or\n'
             '     evidence.jsonl malformed or unreadable, or --dir not a\n'
-            '     usable run directory\n'
+            '     usable run directory; in list and export, an\n'
+            '     evidence.jsonl line that is not valid JSON or not a\n'
+            '     JSON object (its line number is named)\n'
             '  2  command-line usage error (argparse convention)'
         ),
     )
@@ -275,7 +294,8 @@ def main() -> None:
                'JSON, not an object or not UTF-8 text, source_id/quote missing or not '
                'strings, locator not a string, evidence_type missing or '
                'unknown, source_id not registered in sources.jsonl, '
-               'sources.jsonl or evidence.jsonl malformed or unreadable, '
+               'sources.jsonl or evidence.jsonl malformed or unreadable '
+               '(a damaged line\'s number is named), '
                'or --dir not a usable run directory — each reported as '
                'one {"error": ...} JSON line on stderr; 2 command-line '
                'usage errors (argparse convention).')

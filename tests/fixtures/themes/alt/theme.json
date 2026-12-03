@@ -4,7 +4,7 @@
     "surface": "#FCFCF9",
     "ink": "#1F2A23",
     "body": "#37423A",
-    "muted": "#6E7D73",
+    "muted": "#627167",
     "line": "#E3E7E1",
     "line_strong": "#CBD2CB",
     "fill": "#F0F3EE",
@@ -33,6 +33,6 @@
   "qa": {
     "allowed_colors": [],
     "forbidden_colors": {},
-    "forbid_dark_surfaces": true
+    "mode": "light"
   }
 }
