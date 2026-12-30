@@ -82,6 +82,8 @@ Every search goes through the one fallback chain below, in order: search with th
 3. Then the harness's URL-fetch tool, for reading a specific page the search results name.
 4. Then `curl -sL`, the last resort for a direct URL fetch.
 
+**Reddit step.** For Reddit content, search and fetch through an archive search service in place of steps 3 and 4, and never request reddit.com or redd.it by any step: the [Reddit archive recipe](reddit-archives.md) gives the source order, the requests, the budget and what the report says when an archive is down.
+
 Record which provider the run uses: pass it to `citation_manager.py init-run --search-provider NAME` (`search-cli` for step 1, `harness-web-search` for step 2), which writes `provider_config.primary` in the run manifest; omit the flag and the manifest records `null`. The other docs link here for this chain instead of restating it.
 
 **Step 2: Spawn parallel deep-dive agents**
@@ -177,6 +179,8 @@ The average is the `average_overall` field of `python3 scripts/source_evaluator.
 ## Phase 4: TRIANGULATE - Cross-Reference Verification
 
 **Objective:** Validate information across multiple independent sources
+
+**Forum (Reddit) results are leads.** A claim a Reddit user made needs no exhaustive check, because its entry says it came from Reddit. For each point taken from a thread, search for a primary source within the bound for one lead, in search queries: quick 1, standard 2, deep 3, ultradeep 5. Record the outcome with `python3 scripts/lead_store.py add`, and when one is found, cite the primary source for that claim. [citations.md](../references/citations.md#leads-and-the-label) has the command and what the records decide.
 
 **Activities:**
 1. Identify claims requiring verification

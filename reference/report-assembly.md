@@ -75,13 +75,19 @@ python3 scripts/citation_manager.py register-source \
 # Returns stable source_id (sha256-based, survives renumbering and continuation)
 ```
 
+**Correct a wrong title** (registering the same source again answers `duplicate` and changes nothing):
+```bash
+python3 scripts/citation_manager.py set-title \
+  --source-id [source_id] --title "..." --dir [folder]
+```
+
 **Assign display numbers after all sources registered:**
 ```bash
 python3 scripts/citation_manager.py assign-display-numbers --dir [folder]
 # Maps stable source_ids to [1], [2], [3]... for rendering
 ```
 
-Source identity is stable across edits and continuation. The display-number map is stored in the run folder as `display_numbers.json` (saved by `assign-display-numbers`, rewritten in citation order by `renumber-report` in the Phase 8 gate chain). This survives context compaction and enables continuation agents to pick up citation state via stable IDs.
+Source identity is stable across edits and continuation. The display-number map is stored in the run folder as `display_numbers.json` (saved by `assign-display-numbers`, rewritten in citation order by `renumber-report` in the Phase 8 gate chain). This survives context compaction and enables continuation agents to pick up citation state via stable IDs. A draft's `[N]` is the number this map gives its source, and a source registered once the map exists takes the next free number: run `assign-display-numbers` again and cite the number it prints, never a guessed one. When the report's bibliography and the map disagree about what a number names, `renumber-report` stops with one error naming each mismatched number, both sources and the repair (`references/citations.md` states the rule).
 
 **Section sequence** (comprehensive-report; every other format writes the sections its template in `references/report-templates/` lists, which are the sections `validate_report.py` requires):
 

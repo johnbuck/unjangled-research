@@ -72,6 +72,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 from bibliography import extract_citations, reader_facing_text  # noqa: E402
+from forum_sources import without_forum_entries  # noqa: E402
 from jsonl_helpers import (  # noqa: E402
     append_jsonl,
     fail_json as _fail,
@@ -394,7 +395,8 @@ def cmd_extract(args: argparse.Namespace) -> None:
     # splitting into sections: its entries are citations, not claims, and
     # post-bibliography appendices stay. parse_sections consumes headings,
     # so the section-level reader_facing_text call cannot see this one.
-    sections = parse_sections(reader_facing_text(markdown))
+    # Reddit's note lines (what could not be searched) are not claims either.
+    sections = parse_sections(without_forum_entries(reader_facing_text(markdown)))
     extraction_id = datetime.now(timezone.utc).isoformat()
     added = 0
     skipped = 0

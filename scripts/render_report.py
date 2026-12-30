@@ -242,11 +242,17 @@ def _bibliography(sources, notes=()):
         else:
             pub = ""
         url = ""
+        note = src.get("note")
+        if note:
+            # a forum source's label and provenance line, where the entry
+            # states them: after the subreddit and date, before the link
+            sep = "" if (publisher or title_raw).endswith(".") else "."
+            pub += f'{sep} <span class="rf-ref-note rf-fine">{esc(note)}</span>'
         if src_url:
             # the period that closes the entry lands with the URL — one
             # only: the title or publisher it follows may keep its own
             # ('…vol. 2.', 'Foo Inc.'), like the head's own guard
-            tail = publisher or title_raw
+            tail = note or publisher or title_raw
             sep = (("" if tail.endswith(".") else ".") + " ") if tail else ""
             url_text = esc(src_url)
             url = (f'{sep}<a class="rf-ref-url" href="{url_text}">{url_text}</a>'

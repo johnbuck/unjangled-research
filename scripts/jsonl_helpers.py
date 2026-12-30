@@ -53,6 +53,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 # The schema's source_id shape, verbatim: schemas/source.schema.json and
 # schemas/source_snapshot.schema.json pin the same pattern. An id becomes
@@ -73,6 +74,40 @@ def is_source_id(value) -> bool:
 def append_jsonl(path: str, obj: dict) -> None:
     with open(path, 'a') as f:
         f.write(json.dumps(obj, ensure_ascii=False) + '\n')
+
+
+def rewrite_jsonl(path: str, change) -> None:
+    """Rewrite a store through a temp file and os.replace, so it is
+    never half written. change(row) returns the row itself to keep its
+    line byte for byte, another dict to write in its place, or None to
+    drop it. Only for a store already read through read_jsonl_guarded,
+    so every non-blank line parses."""
+    with open(path, encoding='utf-8', newline='') as f:
+        lines = f.readlines()
+    kept = []
+    for line in lines:
+        if line.strip():
+            row = json.loads(line.strip())
+            new = change(row)
+            if new is None:
+                continue
+            if new is not row:
+                line = json.dumps(new, ensure_ascii=False) + '\n'
+        kept.append(line)
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)),
+                                    suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            f.writelines(kept)
+        # mkstemp creates 0600; keep the store's own mode.
+        os.chmod(tmp_path, os.stat(path).st_mode & 0o777)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def read_jsonl(path: str) -> list[dict]:

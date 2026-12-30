@@ -24,7 +24,12 @@ the draft written with those numbers, evidence captured):
   with validate_report's WARN and the 'below floor justified: <reason>'
   qa_notes entry; without the flag it fails at step 9;
 - the retry count: consecutive failed attempts are counted and reported,
-  and a passing run resets them;
+  and a passing run resets them; after 3 retry cycles the runner refuses
+  to run and leaves the decision to the operator (backlog bug 6);
+- a draft whose bibliography is out of step with the saved display-number
+  map fails the chain at step 4 with renumber-report's one JSON error line
+  echoed and nothing written, and passes once the report follows the map
+  (backlog bug 6);
 - the run's theme reaches the render and theme-QA steps (epic 7 story 1):
   under every shipped theme but neutral the chain renders that theme's
   surface and gates it as that theme, the argv handed to steps 13 and 15
@@ -722,10 +727,72 @@ class TestRetryCounting(RunnerCase):
         code, out, err = self.run_runner(FakeUrlopen(ROUTES))
         self.assertEqual(code, 0, f"stdout:\n{out}\nstderr:\n{err}")
         self.assertIn("chain attempt 2", out)
-        self.assertIn("retry cycle 1 of 3", out)
+        self.assertIn("0 of 3 retry cycles used", out)
         self.assertIn("report.md was edited since the failed attempt", out)
         self.assertFalse(os.path.exists(
             os.path.join(self.run_dir, run_gate_chain.STATE_NAME)))
+
+    def read_state(self):
+        with open(os.path.join(self.run_dir, run_gate_chain.STATE_NAME)) as f:
+            return json.load(f)
+
+    def write_state(self, **state):
+        with open(os.path.join(self.run_dir, run_gate_chain.STATE_NAME),
+                  "w") as f:
+            json.dump(state, f)
+
+    def fail_at(self, step):
+        """Run the chain once, expecting a failure at that step."""
+        code, out, err = self.run_runner(FakeUrlopen(ROUTES))
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"gate chain failed at step {step}/15", err)
+        return out, err
+
+    def test_a_later_step_is_progress_and_an_earlier_one_counts(self):
+        self.inject_uncited_sentence()
+        self.fail_at(8)
+        self.assertEqual(self.read_state()["retries"], 0)
+        self.remove_uncited_sentence()
+        self.append_fabricated_quote()
+        out, _err = self.fail_at(12)
+        self.assertIn("not counted as a retry cycle", out)
+        self.assertEqual((self.read_state()["attempts"],
+                          self.read_state()["retries"]), (2, 0))
+        self.fail_at(12)    # the same step
+        self.assertEqual(self.read_state()["retries"], 1)
+        self.inject_uncited_sentence()
+        out, _err = self.fail_at(8)    # an earlier one
+        self.assertIn("retry cycle 2 of 3 used", out)
+        self.assertEqual((self.read_state()["attempts"],
+                          self.read_state()["retries"]), (4, 2))
+
+    def test_ten_failed_runs_stop_the_chain_whatever_the_retries(self):
+        self.inject_uncited_sentence()
+        self.write_state(attempts=9, retries=0, last_failed_step=1)
+        _out, err = self.fail_at(8)
+        self.assertIn("ERROR: 10 failed runs used and still failing", err)
+        self.assertEqual((self.read_state()["attempts"],
+                          self.read_state()["retries"]), (10, 0))
+        code, out, err = self.run_runner(FakeUrlopen(ROUTES))
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertTrue(err.startswith(
+            "ERROR: 10 failed runs already used and still failing"), err)
+        self.assertIn("The operator must decide what happens next", err)
+        self.assertEqual(self.gate_argv, {})
+
+    def test_old_state_file_still_counts(self):
+        """A file written before 'retries' existed: every failed run after
+        the first was a counted retry."""
+        self.inject_uncited_sentence()
+        self.write_state(attempts=4, report_sha256=None, last_failed_step=8)
+        code, out, err = self.run_runner(FakeUrlopen(ROUTES))
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn("3 retry cycles already used", err)
+
+        self.write_state(attempts=2, report_sha256=None, last_failed_step=8)
+        self.fail_at(8)
+        self.assertEqual((self.read_state()["attempts"],
+                          self.read_state()["retries"]), (3, 2))
 
     def test_unedited_failure_is_called_out_and_counted(self):
         self.append_fabricated_quote()
@@ -740,6 +807,152 @@ class TestRetryCounting(RunnerCase):
         with open(os.path.join(self.run_dir, run_gate_chain.STATE_NAME)) as f:
             state = json.load(f)
         self.assertEqual(state["attempts"], 2)
+
+    def test_cap_is_a_hard_stop_after_three_retry_cycles(self):
+        """Backlog bug 6: the 3-retry-cycle cap stops the runner. After
+        the first attempt and three retry cycles have failed, the next
+        invocation exits 1 before any gate runs, with one ERROR line
+        that says the operator must decide, names gate_chain.json as the
+        file whose removal allows another round, and forbids an agent to
+        remove it without the operator's go-ahead. On ec3ab97 that
+        invocation printed the cap error and then ran the chain anyway.
+        A passing run still clears the counter."""
+        self.inject_uncited_sentence()
+        for attempt in range(1, 5):    # the first attempt, then cycles 1-3
+            code, out, err = self.run_runner(FakeUrlopen(ROUTES))
+            self.assertEqual(code, 1, err)
+            self.assertEqual(len(self.step_lines(out)), 8, out)
+            if attempt == 4:
+                # the run that uses the last cycle already says who decides
+                self.assertIn("ERROR: 3 retry cycles used and still failing",
+                              err)
+                self.assertIn("The operator must decide what happens next",
+                              err)
+        state_path = os.path.join(self.run_dir, run_gate_chain.STATE_NAME)
+        with open(state_path) as f:
+            state_before = f.read()
+        self.assertEqual(json.loads(state_before)["attempts"], 4)
+        with open(self.report, "rb") as f:
+            report_before = f.read()
+
+        code, out, err = self.run_runner(FakeUrlopen(ROUTES))
+
+        self.assertEqual(code, 1, f"stdout:\n{out}\nstderr:\n{err}")
+        # nothing ran: no step line, not even the opening NOTE
+        self.assertEqual(out, "", "the refused run printed to stdout")
+        self.assertEqual(self.gate_argv, {}, "a gate was handed its argv")
+        error_lines = [line for line in err.splitlines() if line.strip()]
+        self.assertEqual(len(error_lines), 1, err)
+        self.assertNotIn("Traceback", err)
+        line = error_lines[0]
+        self.assertTrue(
+            line.startswith("ERROR: 3 retry cycles already used and still "
+                            "failing"), line)
+        for phrase in ("stop and report the issues to the user",
+                       "no gate was run",
+                       "The operator must decide what happens next",
+                       state_path,
+                       "allows another round of attempts",
+                       "an agent must not remove it without the operator's "
+                       "go-ahead"):
+            self.assertTrue(phrase in line, f"{phrase!r} not in: {line}")
+        # the state file is the lock and is left as it was; the report too
+        with open(state_path) as f:
+            self.assertEqual(f.read(), state_before)
+        with open(self.report, "rb") as f:
+            self.assertEqual(f.read(), report_before)
+
+        # the operator's repair: the report fixed and the state file
+        # removed by the operator -- the next run starts at attempt 1,
+        # and passing still clears the counter
+        self.remove_uncited_sentence()
+        os.unlink(state_path)
+        code, out, err = self.run_runner(FakeUrlopen(ROUTES))
+        self.assertEqual(code, 0, f"stdout:\n{out}\nstderr:\n{err}")
+        self.assertIn("gate chain passed -- 12 steps, attempt 1", out)
+        self.assertNotIn("chain attempt", out)
+        self.assertFalse(os.path.exists(state_path))
+
+
+class TestOutOfStepBibliography(RunnerCase):
+    """Backlog bug 6, end to end through the runner: a draft whose
+    bibliography numbers the sources in another order than they were
+    registered (the author numbered the body by her own list). The map
+    and the report then disagree about what [N] means. On ec3ab97
+    renumber-report saw the disagreement, dropped it, and the chain
+    passed with the retention sentence citing the wrong source; now the
+    chain stops at step 4, names the disagreement and writes nothing,
+    and passes once the report follows the map's numbering."""
+
+    FIXTURE = "quick_brief_chain.md"
+    REGISTRATION = ("https://example.com/alpha", "https://example.com/beta",
+                    "https://example.com/gamma")
+    OUTPUTS = ("markdown",)
+
+    def test_chain_stops_at_step_4_and_passes_once_report_and_map_agree(self):
+        with open(self.report, encoding="utf-8") as f:
+            text = f.read()
+        heading = "\n## Bibliography\n"
+        body, bibliography = text.split(heading, 1)
+        # her list: beta is [1] and alpha is [2], in the body and in the list
+        body = re.sub(r"\[(\d)\]",
+                      lambda m: {"1": "[2]", "2": "[1]"}.get(
+                          m.group(1), m.group(0)), body)
+        self.assertIn("lift retention of covered material by a clear margin [2].", body)
+        lines = bibliography.splitlines(keepends=True)
+        first = next(i for i, l in enumerate(lines) if l.startswith("[1]"))
+        second = next(i for i, l in enumerate(lines) if l.startswith("[2]"))
+        lines[first], lines[second] = (
+            lines[second].replace("[2]", "[1]", 1),
+            lines[first].replace("[1]", "[2]", 1))
+        with open(self.report, "w", encoding="utf-8") as f:
+            f.write(body + heading + "".join(lines))
+        map_path = os.path.join(self.run_dir, "display_numbers.json")
+        with open(map_path, "rb") as f:
+            map_before = f.read()
+        with open(self.report, "rb") as f:
+            report_before = f.read()
+
+        code, out, err = self.run_runner(FakeUrlopen(ROUTES))
+
+        self.assertEqual(code, 1, f"stdout:\n{out}\nstderr:\n{err}")
+        self.assertEqual([step[0] for step in self.step_lines(out)], [1, 2, 3, 4])
+        self.assertIn("step 4/15 citation_manager.py renumber-report -- exit 1 "
+                      "(FAIL)", out)
+        self.assertIn("ERROR: gate chain failed at step 4/15 "
+                      "(citation_manager.py renumber-report) -- exit 1", err)
+        # the gate's one JSON line is echoed, naming both numbers, the
+        # source the report lists and the source the records give
+        json_lines = [line for line in err.splitlines()
+                      if line.startswith('{"error"')]
+        self.assertEqual(len(json_lines), 1, err)
+        payload = json.loads(json_lines[0])
+        self.assertIn("disagrees with the saved display-number map",
+                      payload["error"])
+        self.assertIn('[1] the report lists Time cost of formative checks '
+                      '(https://example.com/beta), which the map numbers [2]',
+                      payload["error"])
+        self.assertIn('[2] the report lists Retention pace in classroom '
+                      'practice (https://example.com/alpha), which the map '
+                      'numbers [1]', payload["error"])
+        self.assertEqual([m["number"] for m in payload["mismatches"]], [1, 2])
+        # nothing was written: report, map; the attempt is on record
+        with open(self.report, "rb") as f:
+            self.assertEqual(f.read(), report_before)
+        with open(map_path, "rb") as f:
+            self.assertEqual(f.read(), map_before)
+        with open(os.path.join(self.run_dir, run_gate_chain.STATE_NAME)) as f:
+            state = json.load(f)
+        self.assertEqual((state["attempts"], state["last_failed_step"]), (1, 4))
+
+        # the repair the error names, one way: the report brought back to
+        # the map's numbering (the fixture as written) -- the chain passes
+        shutil.copy(os.path.join(FIXTURE_DIR, self.FIXTURE), self.report)
+        code, out, err = self.run_runner(FakeUrlopen(ROUTES))
+        self.assertEqual(code, 0, f"stdout:\n{out}\nstderr:\n{err}")
+        self.assertIn("gate chain passed -- 12 steps, attempt 2", out)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.run_dir, run_gate_chain.STATE_NAME)))
 
 
 class TestCrashedGate(RunnerCase):
@@ -1064,6 +1277,50 @@ class TestRunnerWiring(unittest.TestCase):
         section = doc[doc.index("## Phase 8 gate chain"):]
         self.assertIn("run_gate_chain.py", section)
         self.assertIn("one-command form", section)
+
+    def test_quality_gates_states_the_hard_stop(self):
+        """Backlog bug 6: the retry rule in quality-gates.md says the cap
+        is a hard stop, that the operator must decide, which file allows
+        another round, and that an agent may not remove it unbidden."""
+        with open(os.path.join(ROOT, "reference", "quality-gates.md"),
+                  encoding="utf-8") as f:
+            squashed = " ".join(f.read().split())
+        for phrase in ("the operator must decide what happens next",
+                       "`<run_dir>/gate_chain.json`",
+                       "removing that file allows another round of attempts",
+                       "an agent must not remove it without the operator's "
+                       "go-ahead",
+                       "exits 1 before any gate runs"):
+            self.assertTrue(phrase in squashed,
+                            f"quality-gates.md does not say {phrase!r}")
+
+    def test_skill_phase8_paragraph_states_the_hard_stop(self):
+        with open(SKILL_MD, encoding="utf-8") as f:
+            text = f.read()
+        start = text.index("**Phase 8 gates:**")
+        paragraph = text[start:text.index("\n\n", start)]
+        for phrase in ("the operator must decide what happens next",
+                       "`gate_chain.json`",
+                       "without the operator's go-ahead"):
+            self.assertTrue(phrase in paragraph,
+                            f"SKILL.md's Phase 8 paragraph does not say "
+                            f"{phrase!r}")
+
+    def test_runner_help_and_docstring_name_the_cap_refusal(self):
+        for surface, text in (
+                ("module docstring", run_gate_chain.__doc__),
+                ("--help epilog", subprocess.run(
+                    [sys.executable, os.path.join(SCRIPTS, "run_gate_chain.py"),
+                     "--help"], capture_output=True, text=True).stdout)):
+            with self.subTest(surface=surface):
+                flat = " ".join(text.split())
+                for phrase in ("retry cycles are already used",
+                               "exits 1 before any gate runs",
+                               "the operator must decide what happens next",
+                               "gate_chain.json",
+                               "without the operator's go-ahead"):
+                    self.assertTrue(phrase in flat,
+                                    f"{surface} does not say {phrase!r}")
 
 
 if __name__ == "__main__":

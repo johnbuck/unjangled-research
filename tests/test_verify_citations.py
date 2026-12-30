@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Offline tests for verify_citations.py (E1-R4, F7; E2-R1 no-network).
+"""Offline tests for verify_citations.py (E1-R4, F7; E2-R1 no-network;
+backlog bug 6: a non-http locator is not checked).
 
 No network: urllib.request.urlopen is replaced with canned routes (DOI
 JSON metadata and URL HEAD responses alike) or raising fakes (the
@@ -13,6 +14,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -142,6 +144,119 @@ class TestDefaultFailsOnBadResults(MainHarness):
         self.assertEqual(code, 1)
         self.assertIn('No DOI or URL', out)
         self.assertIn('FAIL: Suspicious citations detected', out)
+
+
+FILE_LOCATOR = 'file_locator_report.md'
+FILE_URL = 'file:///run/probe_log.md'
+DOC_PATH = os.path.join(SCRIPTS, '..', 'reference', 'quality-gates.md')
+
+
+def _two_file_entries_report(tmp: str) -> str:
+    """One verified web entry beside two file:// entries (recent years,
+    the shape that made them suspicious before the fix)."""
+    path = os.path.join(tmp, 'report.md')
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(
+            '# Brief\n\n## Analysis\n\n'
+            'One web finding and two of the run\'s own files [1] [2] [3].\n'
+            '\n## Bibliography\n\n'
+            '[1] Fontaine, L. (2020). "Standalone Web Finding About Seasonal '
+            'Migration". https://example.org/web-finding\n'
+            '[2] Operator (2025). "Probe Log of Endpoint Requests". Homelab '
+            'notes. file:///run/probe_log.md\n'
+            '[3] Operator (2026). "Harvest Log of Thread Requests". Homelab '
+            'notes. file:///run/harvest_log.md\n')
+    return path
+
+
+class TestNonHttpLocator(MainHarness):
+    """Backlog bug 6: an entry whose only locator is not http(s) -- a
+    local file:// path -- is not checked, the way verify_citations_v2.py
+    skips the same source. On ec3ab97 the first checker called it
+    suspicious ("Recent year (2026) with no verification method", "No DOI
+    or URL - cannot verify") and failed the run at chain step 11, so a
+    report that cites its own run artifact could not be delivered."""
+
+    def test_file_entry_is_not_checked_and_never_suspicious(self):
+        fake = FakeUrlopen(ROUTES)
+        code, out = self.run_main(FILE_LOCATOR, fake=fake)
+        self.assertEqual(code, 0, out)
+        self.assertIn('Found 3 citations', out)
+        self.assertIn('Suspicious: 0/3', out)
+        self.assertIn('Unverified: 0/3', out)
+        self.assertIn('Not checked: 1/3', out)
+        self.assertIn('NOT CHECKED CITATIONS', out)
+        self.assertIn(f'[3] Non-http locator, not checked: {FILE_URL}', out)
+        self.assertNotIn('No DOI or URL', out)
+        self.assertNotIn('no verification method', out)
+        self.assertNotIn('FAIL:', out)
+        self.assertIn('CITATION VERIFICATION PASSED', out)
+        # nothing is fetched for it: only the two web entries were tried
+        self.assertEqual(len(fake.calls), 2, fake.calls)
+        self.assertFalse(any('file://' in url for url in fake.calls), fake.calls)
+
+    def test_file_entries_sit_outside_the_half_verified_share_and_strict(self):
+        """One verified web entry beside two file entries passes: the
+        share is over the checkable entries (1 of 1), and --strict, which
+        fails an entry verified by neither DOI nor URL, does not fail a
+        not-checked one."""
+        with tempfile.TemporaryDirectory(prefix='ur-vc-') as tmp:
+            report = _two_file_entries_report(tmp)
+            for extra in ((), ('--strict',)):
+                with self.subTest(args=extra):
+                    code, out = self.run_main(report, list(extra))
+                    self.assertEqual(code, 0, out)
+                    self.assertIn('Not checked: 2/3', out)
+                    self.assertIn('Suspicious: 0/3', out)
+                    self.assertNotIn('Less than 50%', out)
+                    self.assertNotIn('STRICT MODE', out)
+                    self.assertIn('CITATION VERIFICATION PASSED', out)
+
+    def test_no_network_run_with_a_file_entry_exits_4(self):
+        """Every web entry fails with a network error: the run is the
+        no-network result (exit 4, deliver marked "citations not
+        checked"), not a failure on the file entry."""
+        fake = RaisingUrlopen(
+            urllib.error.URLError(OSError(101, 'Network is unreachable')))
+        code, out = self.run_main(FILE_LOCATOR, fake=fake)
+        self.assertEqual(code, 4, out)
+        self.assertEqual(out.count('no network: citations could not be checked'), 1)
+        self.assertNotIn('FAIL:', out)
+
+    def test_file_entry_flagged_by_an_offline_rule_stays_suspicious(self):
+        """The locator never makes an entry suspicious; a title an
+        offline rule flags still does, on a file:// entry as on any
+        other."""
+        with open(os.path.join(FIXDIR, FILE_LOCATOR), encoding='utf-8') as f:
+            text = f.read()
+        text = text.replace('"Probe Log of Endpoint Requests"',
+                            '"Placeholder TBD example"', 1)
+        self.assertIn('Placeholder TBD example', text)
+        with tempfile.TemporaryDirectory(prefix='ur-vc-') as tmp:
+            path = os.path.join(tmp, 'report.md')
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(text)
+            code, out = self.run_main(path)
+        self.assertEqual(code, 1)
+        self.assertIn('Suspicious: 1/3', out)
+        self.assertIn('Not checked: 0/3', out)
+        self.assertIn('Placeholder text in title', out)
+        self.assertIn('FAIL: Suspicious citations detected', out)
+
+    def test_help_and_doc_state_the_not_checked_outcome(self):
+        """The command's --help and reference/quality-gates.md say what a
+        non-http locator means for this gate."""
+        help_text = subprocess.run(
+            [sys.executable, os.path.join(SCRIPTS, 'verify_citations.py'),
+             '--help'], capture_output=True, text=True).stdout
+        self.assertIn('not checked', ' '.join(help_text.split()))
+        with open(DOC_PATH, encoding='utf-8') as f:
+            squashed = ' '.join(f.read().split())
+        for phrase in ('never suspicious, never counted unverified',
+                       'skips the same source the same way'):
+            self.assertTrue(phrase in squashed,
+                            f'reference/quality-gates.md does not say '
+                            f'{phrase!r} (step 11, the not-checked entry)')
 
 
 class TestStrict(MainHarness):

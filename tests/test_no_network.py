@@ -433,8 +433,8 @@ class TestQualityGatesDoc(unittest.TestCase):
     def test_retry_paragraph_exempts_exit_4(self):
         import re as _re
         squashed = _re.sub(r'\s+', ' ', self.doc)
-        self.assertIn('does not count toward the 3 cycles', squashed)
-        self.assertIn('does not count toward the 3-retry rule', squashed)
+        self.assertIn('it counts toward neither limit', squashed)
+        self.assertIn('does not count toward either retry limit', squashed)
         self.assertIn('does not send the chain back to step 1', squashed)
 
 

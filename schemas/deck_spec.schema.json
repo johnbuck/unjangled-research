@@ -194,7 +194,8 @@
         "n": { "$ref": "#/$defs/ref" },
         "title": { "type": "string", "maxLength": 70 },
         "publisher": { "type": ["string", "null"], "maxLength": 60 },
-        "url": { "type": ["string", "null"] }
+        "url": { "type": ["string", "null"] },
+        "note": { "type": "string", "maxLength": 300, "description": "Forum sources only: the label and provenance sentences, printed as a second muted line" }
       },
       "additionalProperties": false
     },
@@ -428,6 +429,11 @@
               "type": "integer",
               "minimum": 0,
               "description": "Count of sources beyond the listed ones; shown as \"+N more in the full report\""
+            },
+            "more_forum": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 1 },
+              "description": "Citation numbers of forum sources among those not listed; named on the \"more\" line"
             },
             "notes": { "$ref": "#/$defs/notes" },
             "section": { "$ref": "#/$defs/section" }

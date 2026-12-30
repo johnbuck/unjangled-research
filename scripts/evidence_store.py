@@ -14,6 +14,8 @@ CLI subcommands:
               registered in the run's sources.jsonl, with exit 1
   list         List evidence rows, optionally filtered by source_id
   export       Export evidence as JSON array
+  remove       Delete rows by evidence_id and name each one removed; an
+              id that matches no row is an error and nothing is removed
 
 Every store read goes through the shared line-numbered reader (epic 6
 story 3, E6-R3): a sources.jsonl or evidence.jsonl line that is not
@@ -24,7 +26,9 @@ written -- never a traceback.
 Evidence identity:
   evidence_id = sha256(source_id + normalized_quote + locator)[:16]
 
-All state is append-only JSONL. Evidence is never modified after capture.
+State is append-only JSONL. A row is never edited after capture; remove
+is the one command that takes a row out, so a badly cut quote can be
+added again correctly.
 """
 
 try:
@@ -55,6 +59,7 @@ from jsonl_helpers import (  # noqa: E402
     read_jsonl_guarded,
     read_jsonl_objects,
     require_run_dir,
+    rewrite_jsonl,
 )
 
 
@@ -257,6 +262,34 @@ def cmd_export(args: argparse.Namespace) -> None:
     print(json.dumps(unique, indent=2, ensure_ascii=False))
 
 
+def cmd_remove(args: argparse.Namespace) -> None:
+    """Delete the rows with the given evidence_ids and name them."""
+    require_run_dir(args.dir)
+    evidence_path = os.path.join(args.dir, 'evidence.jsonl')
+    rows = read_jsonl_guarded(evidence_path, 'remove')
+    wanted = set(args.id)
+    removed = [r for r in rows if r.get('evidence_id') in wanted]
+    unknown = wanted - {r.get('evidence_id') for r in removed}
+    if unknown:
+        _fail(f"no evidence row has the id {', '.join(sorted(unknown))}; "
+              'nothing was removed (evidence_store.py list shows the ids)')
+    try:
+        rewrite_jsonl(
+            evidence_path,
+            lambda row: None if row.get('evidence_id') in wanted else row)
+    except OSError as exc:
+        _fail(f'{evidence_path} could not be written '
+              f'({exc.strerror or exc}); nothing was removed — fix its '
+              'permissions or free some space, then run remove again')
+    print(json.dumps({
+        'status': 'removed',
+        'count': len(removed),
+        'removed': [{key: r.get(key) for key in
+                     ('evidence_id', 'source_id', 'evidence_type', 'quote')}
+                    for r in removed],
+    }, indent=2, ensure_ascii=False))
+
+
 # ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
@@ -268,16 +301,17 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             'Exit codes:\n'
-            '  0  success (init, add, list, export)\n'
+            '  0  success (init, add, list, export, remove)\n'
             '  1  input error, reported as one {"error": ...} JSON\n'
             '     line on stderr: in add, --json not valid JSON, not an\n'
             '     object or not UTF-8 text, a required field missing or\n'
             '     not a string, an unknown evidence_type, a source_id not\n'
             '     registered in sources.jsonl, sources.jsonl or\n'
             '     evidence.jsonl malformed or unreadable, or --dir not a\n'
-            '     usable run directory; in list and export, an\n'
+            '     usable run directory; in list, export and remove, an\n'
             '     evidence.jsonl line that is not valid JSON or not a\n'
-            '     JSON object (its line number is named)\n'
+            '     JSON object (its line number is named); in remove, an\n'
+            '     --id that matches no row, or a failed write\n'
             '  2  command-line usage error (argparse convention)'
         ),
     )
@@ -311,6 +345,19 @@ def main() -> None:
     p_export = sub.add_parser('export', help='Export all evidence as JSON array')
     p_export.add_argument('--dir', required=True, help='Run directory')
 
+    # remove
+    p_remove = sub.add_parser(
+        'remove', help='Delete evidence rows and name them',
+        epilog='Exit codes: 0 removed; 1 an --id matches no row (nothing '
+               'is removed), evidence.jsonl malformed, unreadable or not '
+               'writable, or '
+               '--dir not a usable run directory — each reported as one '
+               '{"error": ...} JSON line on stderr; 2 command-line usage '
+               'errors (argparse convention).')
+    p_remove.add_argument('--dir', required=True, help='Run directory containing evidence.jsonl')
+    p_remove.add_argument('--id', required=True, action='append',
+                          help='evidence_id to remove; repeat for more than one')
+
     args = parser.parse_args()
 
     dispatch = {
@@ -318,6 +365,7 @@ def main() -> None:
         'add': cmd_add,
         'list': cmd_list,
         'export': cmd_export,
+        'remove': cmd_remove,
     }
     dispatch[args.command](args)
 

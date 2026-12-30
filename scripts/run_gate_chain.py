@@ -38,9 +38,17 @@ a step line.
 
 Every invocation runs the chain from step 1 (the chain's retry rule:
 any report edit needs the numbering and claim-support blocks again) and
-reports the retry count: consecutive failed attempts are counted in
-<run_dir>/gate_chain.json, reported at the start of the next run, and
-reset (the state file removed) by a passing run.
+reports the retry count. A retry cycle is counted when the chain fails at
+the same step as the failure before it, or an earlier one; a failure at a
+later step is progress and is not counted. Failed runs are counted too.
+Both counts live in <run_dir>/gate_chain.json and are reset (the state
+file removed) by a passing run. Either of two limits is a hard stop, 3
+counted retry cycles or 10 failed runs: once the 3 retry cycles are
+already used, or the 10 failed runs are, the next invocation exits 1
+before any gate runs. Its one ERROR line says the operator must decide
+what happens next, that removing <run_dir>/gate_chain.json allows another
+round of attempts, and that an agent must not remove that file without
+the operator's go-ahead.
 
 Usage:
     python3 scripts/run_gate_chain.py --dir <run_dir> [--format <format>]
@@ -50,8 +58,10 @@ Exit codes:
     0  every applicable chain step passed
     1  a gate failed (the first failing step, its exit code and the
        repair the gate's own output names are printed), the run
-       folder holds no readable run_manifest.json, or the manifest's
-       intake.theme holds a control character (refused before any step)
+       folder holds no readable run_manifest.json, the manifest's
+       intake.theme holds a control character (refused before any step),
+       or the 3 retry cycles or 10 failed runs are already used (refused
+       before any step; the operator must decide)
     2  command-line usage error (argparse convention; includes
        --allow-below-floor with an empty reason)
 """
@@ -95,6 +105,7 @@ CITATIONS_NOTE = (
 QA_NO_NETWORK = "citations not checked: no network"
 
 MAX_RETRY_CYCLES = 3
+MAX_FAILED_RUNS = 10    # whatever steps they failed at
 RENDER_FIRST_STEP = 13
 DEFAULT_THEME = "neutral"
 
@@ -381,11 +392,14 @@ def report_sha256(run_dir: str) -> "str | None":
 
 
 def read_state(run_dir: str) -> dict:
-    """The chain's retry state: consecutive failed attempts, the
-    report's sha256 as the last attempt left it, and the step that
-    attempt failed at. A missing or unreadable state file counts as no
-    prior attempts."""
-    state = {"attempts": 0, "report_sha256": None, "last_failed_step": None}
+    """The chain's retry state: failed runs since the last pass, the
+    retry cycles counted among them, the report's sha256 as the last
+    attempt left it, and the step that attempt failed at. A missing or
+    unreadable state file counts as no prior attempts. A file with no
+    'retries' is the older format, in which every failed run after the
+    first was a retry cycle."""
+    state = {"attempts": 0, "retries": 0, "report_sha256": None,
+             "last_failed_step": None}
     path = os.path.join(run_dir, STATE_NAME)
     try:
         with open(path, encoding="utf-8") as f:
@@ -397,6 +411,11 @@ def read_state(run_dir: str) -> dict:
     attempts = saved.get("attempts")
     if isinstance(attempts, int) and attempts > 0:
         state["attempts"] = attempts
+    retries = saved.get("retries")
+    if isinstance(retries, int) and retries >= 0:
+        state["retries"] = retries
+    else:
+        state["retries"] = max(state["attempts"] - 1, 0)
     state["report_sha256"] = saved.get("report_sha256")
     state["last_failed_step"] = saved.get("last_failed_step")
     return state
@@ -404,9 +423,20 @@ def read_state(run_dir: str) -> dict:
 
 def write_state(run_dir: str, state: dict) -> None:
     path = os.path.join(run_dir, STATE_NAME)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    # written beside it, then moved over it: a cut-short write leaves the
+    # old counts, where a half-written file would reset both limits
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
 
 
 def clear_state(run_dir: str) -> None:
@@ -415,6 +445,34 @@ def clear_state(run_dir: str) -> None:
         os.unlink(os.path.join(run_dir, STATE_NAME))
     except FileNotFoundError:
         pass
+
+
+def is_retry(state: dict, step: int) -> bool:
+    """True when a failure at step counts as a retry cycle: there was a
+    failure before it and the chain got no further than that one did."""
+    if not state["attempts"]:
+        return False
+    last = state["last_failed_step"]
+    return not isinstance(last, int) or step <= last
+
+
+def used_up(state: dict) -> "str | None":
+    """The limit the state has reached, in words, or None."""
+    if state["retries"] >= MAX_RETRY_CYCLES:
+        return f"{MAX_RETRY_CYCLES} retry cycles"
+    if state["attempts"] >= MAX_FAILED_RUNS:
+        return f"{MAX_FAILED_RUNS} failed runs"
+    return None
+
+
+def _retry_cap_decision(run_dir: str) -> str:
+    """The sentence both retry-cap errors end with: who decides what
+    happens next, which file allows another round, and who may remove
+    it. The state file is the operator's to remove, never an agent's."""
+    return (f"The operator must decide what happens next: removing "
+            f"{os.path.join(run_dir, STATE_NAME)} allows another round "
+            f"of attempts, and an agent must not remove it without the "
+            f"operator's go-ahead")
 
 
 def _echo_gate_output(out: str, err: str) -> None:
@@ -446,8 +504,14 @@ there is no --theme flag here. A manifest theme holding a control
 character is refused with one ERROR line and exit 1 before any step
 (it is printed in this command's NOTE lines, so it must stay on one
 line). Every invocation runs the chain from step 1 and reports the
-retry count of the chain's retry rule (maximum 3 cycles, counted across
-runs in <run_dir>/gate_chain.json, reset by a pass).
+retry count of the chain's retry rule, kept across runs in
+<run_dir>/gate_chain.json and reset by a pass. A retry cycle is counted
+only when the chain fails at the same step as the failure before it, or
+an earlier one. When 10 failed runs, or 3 retry cycles are already used,
+the next invocation exits 1 before any gate runs: the operator must
+decide what happens next, removing gate_chain.json allows another round
+of attempts, and an agent must not remove it without the operator's
+go-ahead.
 
 Examples:
   python3 scripts/run_gate_chain.py --dir <run_dir>
@@ -458,8 +522,10 @@ Exit codes:
   0  every applicable chain step passed
   1  a gate failed (the first failing step, its exit code and the repair
      the gate's own output names are printed), the run folder holds
-     no readable run_manifest.json, or the manifest's intake.theme
-     holds a control character (refused before any step)
+     no readable run_manifest.json, the manifest's intake.theme
+     holds a control character (refused before any step), or the 3
+     retry cycles or 10 failed runs are already used (refused before
+     any step; the operator must decide)
   2  command-line usage error (argparse convention; includes
      --allow-below-floor with an empty reason)
         """
@@ -510,10 +576,21 @@ Exit codes:
     html = wants_html(manifest)
 
     state = read_state(run_dir)
+    limit = used_up(state)
+    if limit:
+        # Either cap is a hard stop. Refused before the opening NOTE and
+        # any step, so nothing runs and no attempt is counted; the state
+        # file stays exactly as it is. Removing it is the operator's
+        # decision -- it is what allows another round.
+        print(f"ERROR: {limit} already used and "
+              "still failing -- stop and report the issues to the user; "
+              "no gate was run. " + _retry_cap_decision(run_dir),
+              file=sys.stderr)
+        sys.exit(1)
     attempt = state["attempts"] + 1
     if attempt > 1:
-        print(f"NOTE: chain attempt {attempt} -- retry cycle "
-              f"{attempt - 1} of {MAX_RETRY_CYCLES}; the chain re-runs "
+        print(f"NOTE: chain attempt {attempt} -- {state['retries']} of "
+              f"{MAX_RETRY_CYCLES} retry cycles used; the chain re-runs "
               "from step 1")
         current_sha = report_sha256(run_dir)
         if (state["report_sha256"] is not None
@@ -523,10 +600,6 @@ Exit codes:
                   "the same way")
         elif state["report_sha256"] is not None:
             print("NOTE: report.md was edited since the failed attempt")
-        if state["attempts"] > MAX_RETRY_CYCLES:
-            print(f"ERROR: {MAX_RETRY_CYCLES} retry cycles already used "
-                  "and still failing -- stop and report the issues to "
-                  "the user", file=sys.stderr)
 
     plan = ("steps 1-15 (html report chosen)" if html
             else "steps 1-12 (markdown-only)")
@@ -578,23 +651,32 @@ Exit codes:
 
     if failed is not None:
         step, code = failed
-        attempts = state["attempts"] + 1
-        write_state(run_dir, {
-            "attempts": attempts,
+        counted = is_retry(state, step["n"])
+        now = {
+            "attempts": state["attempts"] + 1,
+            "retries": state["retries"] + counted,
             "report_sha256": report_sha256(run_dir),
             "last_failed_step": step["n"],
-        })
+        }
+        write_state(run_dir, now)
         print(f"ERROR: gate chain failed at step {step['n']}/15 "
               f"({_step_label(step)}) -- exit {code}; the gate's output "
               "above names the repair -- fix it, then re-run this "
               "command (the chain re-runs from step 1)", file=sys.stderr)
-        if attempt > 1:
-            print(f"NOTE: retry cycle {attempt - 1} of "
+        if counted:
+            print(f"NOTE: retry cycle {now['retries']} of "
                   f"{MAX_RETRY_CYCLES} used")
-        if attempts > MAX_RETRY_CYCLES:
-            print(f"ERROR: {MAX_RETRY_CYCLES} retry cycles used and still "
-                  "failing -- stop and report the issues to the user",
-                  file=sys.stderr)
+        elif attempt > 1:
+            print("NOTE: this failure is at a later step than the one before "
+                  "-- progress, not counted as a retry cycle "
+                  f"({now['retries']} of {MAX_RETRY_CYCLES} used)")
+        limit = used_up(now)
+        if limit:
+            # A limit is reached: the next invocation is refused above,
+            # so this run's output must say who decides.
+            print(f"ERROR: {limit} used and still "
+                  "failing -- stop and report the issues to the user. "
+                  + _retry_cap_decision(run_dir), file=sys.stderr)
         sys.exit(1)
 
     clear_state(run_dir)

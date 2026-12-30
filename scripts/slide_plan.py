@@ -230,18 +230,34 @@ def _facet_spec(idx, facet):
     return spec
 
 
+def more_sources_line(more, forum=()):
+    """The line under a sources slide that could not list them all."""
+    line = f"+{more} more in the full report"
+    if forum:
+        line += ", forum sources among them: " + ", ".join(f"[{n}]" for n in forum)
+    return line
+
+
 def _sources_spec(model):
     sources = [s for s in (model.get("sources") or []) if s]
-    shown = sources[:SOURCE_SLIDE_MAX]
-    more = len(sources) - len(shown)
+    # forum rows (the ones with a note) take their places first, so the label
+    # and archive line travel wherever they stand; the list keeps its order
+    order = sorted(range(len(sources)), key=lambda i: not sources[i].get("note"))
+    chosen = set(order[:SOURCE_SLIDE_MAX])
+    numbers = [int(src.get("n") or (i + 1)) for i, src in enumerate(sources)]
+    left_forum = [numbers[i] for i, src in enumerate(sources)
+                  if i not in chosen and src.get("note")]
+    more = len(sources) - len(chosen)
     entries = []
-    for i, src in enumerate(shown):
-        n = int(src.get("n") or (i + 1))
+    for i in sorted(chosen):
+        src, n = sources[i], numbers[i]
         entries.append({
             "n": n,
             "title": clip(src.get("title") or src.get("url") or f"Source {n}", 70),
             "publisher": clip(src.get("publisher"), 60) if src.get("publisher") else None,
             "url": src.get("url"),
+            # a forum source's label and provenance line travel whole
+            **({"note": clip(src["note"], 300)} if src.get("note") else {}),
         })
     return {
         "kind": "sources",
@@ -250,6 +266,7 @@ def _sources_spec(model):
         "section": "Sources",
         "sources": entries,
         "more_sources": more,
+        **({"more_forum": left_forum} if left_forum else {}),
         "notes": f"{len(sources)} sources in the full report"
                  + (f"; {more} beyond the {SOURCE_SLIDE_MAX} shown" if more > 0 else ""),
     }

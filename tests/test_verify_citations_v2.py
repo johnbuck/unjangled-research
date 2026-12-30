@@ -4,7 +4,9 @@ epic saved-sources E2-R1/E2-R2: snapshot persistence and quotes checked
 against the saved copies; epic 6 story 3, E6-R3: a damaged store line is
 one ERROR naming the store file and its line; epic 7 story 2, E7-R4: a
 source_id outside the schema's 16-hex shape is refused at the read, and
-the snapshot write and read paths refuse it before any file is opened).
+the snapshot write and read paths refuse it before any file is opened;
+backlog bug 6: a quote carrying markdown marks is compared once more
+with the marks stripped from both sides).
 
 No network: urllib.request.urlopen is replaced with canned responses.
 Run directories live in temp dirs; nothing writes inside the repo.
@@ -29,6 +31,7 @@ from datetime import datetime
 SCRIPT = os.path.join(os.path.dirname(__file__), '..', 'scripts', 'verify_citations_v2.py')
 FIXTURE = os.path.join(os.path.dirname(__file__), 'fixtures', 'verify_citations_v2', 'example_page.html')
 SCHEMAS = os.path.join(os.path.dirname(__file__), '..', 'schemas')
+DOC_PATH = os.path.join(os.path.dirname(__file__), '..', 'reference', 'quality-gates.md')
 
 URL = 'https://example.com/results'
 BOGUS_URL = 'https://example.com/bogus'
@@ -329,6 +332,115 @@ class TestNoFalseMatches(MainHarness):
     def test_block_tags_do_not_join_words(self):
         self.assertEqual(self.check('ends here. Second paragraph starts'), 'verified')
         self.assertEqual(self.check('ends here.Second paragraph starts'), 'MISS')
+
+
+class TestMarkdownMarksInQuotes(MainHarness):
+    """Backlog bug 6: a quote copied from rendered markdown keeps the
+    marks ('**2024**', '`two`'), while the fetched page carries them as
+    tags that page_text dropped. On ec3ab97 such a quote was a fidelity
+    miss and failed the chain at step 12 although its words were on the
+    page. A quote that misses is compared once more with '**', '__' and
+    backticks stripped from both sides; words are never removed, so a
+    quote with different words still misses."""
+
+    PAGE = (
+        '<html><body>'
+        '<p>Daily two-question exit tickets lifted retention of covered '
+        'material across the trial classrooms in <strong>2024</strong>.</p>'
+        '<p>Completion stayed under three minutes whenever each formative '
+        'ticket held <code>two</code> questions.</p>'
+        '<p>Weekly checks suited <b>stable</b> curricula.</p>'
+        '</body></html>'
+    )
+    PLAIN = ('Daily two-question exit tickets lifted retention of covered '
+             'material across the trial classrooms in 2024.')
+
+    def status_of(self, quote: str, page: str | None = None) -> tuple:
+        d = self.make_run([source_row()], [quote_row('ev_md_001', quote)])
+        code, rep = self.run_main({URL: (200, page or self.PAGE)}, d)
+        return code, rep['detail'][0]['status']
+
+    def test_marks_are_ignored_but_words_are_not(self):
+        """The marks do not keep a quote from its page text, and the
+        second comparison cannot make other words match."""
+        for quote in (
+            'Daily two-question exit tickets lifted retention of covered '
+            'material across the trial classrooms in **2024**.',
+            'Daily two-question exit tickets lifted retention of covered '
+            'material across the trial classrooms in __2024__.',
+            'Completion stayed under three minutes whenever each formative '
+            'ticket held `two` questions.',
+            'Completion stayed under three minutes whenever each formative '
+            'ticket held ``two`` questions.',
+            'Weekly checks suited **stable** curricula.',
+        ):
+            with self.subTest(quote=quote):
+                code, status = self.status_of(quote)
+                self.assertEqual((code, status), (0, 'verified'))
+        # ... and the second comparison cannot make other words match:
+        # another year, another count, another word, with or without marks
+        for quote in (
+            'Daily two-question exit tickets lifted retention of covered '
+            'material across the trial classrooms in **2099**.',
+            'Completion stayed under three minutes whenever each formative '
+            'ticket held `three` questions.',
+            'Daily two-question exit tickets lifted **attention** of covered '
+            'material across the trial classrooms in 2024.',
+        ):
+            with self.subTest(quote=quote):
+                code, status = self.status_of(quote)
+                self.assertEqual((code, status), (1, 'MISS'))
+
+    def test_code_identifiers_with_double_underscores_keep_their_words(self):
+        """A dunder name is found as written; a quote naming another
+        identifier misses with or without the underscores, so stripping
+        '__' never turns one word into another."""
+        page = ('<html><body><p>The class defines __init__ and __repr__ '
+                'for every record.</p></body></html>')
+        for quote, expected in (
+            ('The class defines __init__ and __repr__ for every record.',
+             (0, 'verified')),
+            ('The class defines `__init__` and `__repr__` for every record.',
+             (0, 'verified')),
+            ('The class defines __init__ and __str__ for every record.',
+             (1, 'MISS')),
+            ('The class defines `__new__` and `__repr__` for every record.',
+             (1, 'MISS')),
+            ('The class defines __init__ and __repr__ for every document.',
+             (1, 'MISS')),
+        ):
+            with self.subTest(quote=quote):
+                self.assertEqual(self.status_of(quote, page=page), expected)
+
+    def test_unmarked_quote_on_a_raw_markdown_page_verifies(self):
+        """A page served as raw markdown keeps its marks in the visible
+        text. The plain quote finds it only through the second
+        comparison, which strips the page too; the marked quote against
+        that page was always found by the first."""
+        raw = ('Daily two-question exit tickets lifted retention of covered '
+               'material across the trial classrooms in **2024**.')
+        self.assertEqual(self.status_of(self.PLAIN, page=raw), (0, 'verified'))
+        self.assertEqual(self.status_of(raw, page=raw), (0, 'verified'))
+
+    def test_strip_removes_only_the_marks(self):
+        import verify_citations_v2 as v2
+        self.assertEqual(v2.strip_md_marks('a **b** `c` ``d`` __e__ f_g *h*'),
+                         'a b c d e f_g *h*')
+        self.assertEqual(v2.strip_md_marks('snake_case and 2*3'),
+                         'snake_case and 2*3')
+
+    def test_help_and_doc_state_the_second_comparison(self):
+        """The command's --help and quality-gates.md step 12 say that a
+        missing quote is compared once more without the marks."""
+        proc = subprocess.run(
+            [sys.executable, SCRIPT, '--help'], capture_output=True, text=True)
+        self.assertIn('markdown marks', ' '.join(proc.stdout.split()))
+        with open(DOC_PATH, encoding='utf-8') as f:
+            squashed = ' '.join(f.read().split())
+        phrase = 'compared once more with markdown marks'
+        self.assertTrue(phrase in squashed,
+                        f'reference/quality-gates.md does not say {phrase!r} '
+                        '(step 12)')
 
 
 class TestCitedOnlyChecking(MainHarness):

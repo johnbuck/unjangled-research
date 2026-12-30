@@ -52,6 +52,11 @@ on stderr -- a malformed --date or a missing sources.jsonl (nothing on
 stdout), or one or more row defects (stdout still carries every scored
 row); 2 usage.
 
+A forum source's overall_score is fixed, whatever the other scores say:
+50, or 65 in --dir mode when the run's leads.jsonl shows it corroborated
+(see lead_store.py). A --url on reddit.com scores 50. A damaged
+leads.jsonl is listed in "defects" and every forum source scores 50.
+
 Domain matching uses registrable-domain suffixes everywhere:
 domain == known or domain.endswith('.' + known). So nature.com matches
 sub.nature.com, but never notnature.com or nature.com.evil.com.
@@ -62,7 +67,7 @@ try:
 except ModuleNotFoundError:  # python -I / -P: script dir not on sys.path
     pass
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Optional
 from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
@@ -71,6 +76,13 @@ import json
 import os
 import re
 import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:  # python -I / -P: script dir not on sys.path
+    sys.path.insert(0, _HERE)
+from forum_sources import (completed_row, corroborated_source_ids,  # noqa: E402
+                           is_forum_source, is_reddit_url, read_leads,
+                           read_thread_records)
 
 
 @dataclass
@@ -459,6 +471,19 @@ class SourceEvaluator:
             return "verify"
 
 
+def _rate_forum(score: CredibilityScore, corroborated: bool) -> CredibilityScore:
+    """A forum source's overall score is fixed: 50, or 65 once the run's lead
+    records show a registered primary source behind it. The component scores
+    stay as computed."""
+    overall = 65.0 if corroborated else 50.0
+    return replace(
+        score, overall_score=overall,
+        recommendation=SourceEvaluator()._generate_recommendation(overall),
+        factors={**score.factors,
+                 'corroboration': ('corroborated by a registered primary source'
+                                   if corroborated else 'not corroborated')})
+
+
 def _score_to_dict(
     score: CredibilityScore,
     url: str,
@@ -495,7 +520,7 @@ def _row_year(row: dict) -> Optional[str]:
 
 
 def _score_row(evaluator: SourceEvaluator, row: dict, defects: list,
-               lineno: int) -> Optional[Dict[str, object]]:
+               lineno: int, corroborated: set) -> Optional[Dict[str, object]]:
     """Score one sources.jsonl row. A defective field is recorded in
     defects and treated as absent, so the row still scores; only a row
     with nothing to score (no URL) is skipped and returns None."""
@@ -541,6 +566,8 @@ def _score_row(evaluator: SourceEvaluator, row: dict, defects: list,
 
     score = evaluator.evaluate_source(
         url, title, publication_date=publication_date, author=author)
+    if is_forum_source(row):
+        score = _rate_forum(score, source_id in corroborated)
     return _score_to_dict(score, url, title, evaluator._extract_domain(url),
                           source_id=source_id)
 
@@ -564,6 +591,10 @@ def _score_dir(evaluator: SourceEvaluator, run_dir: str) -> int:
 
     scores = []
     defects = []
+    leads, lead_problem = read_leads(run_dir)
+    corroborated = corroborated_source_ids(leads, run_dir)
+    records = read_thread_records(run_dir)
+    forum_rows = 0
     with open(sources_path, encoding='utf-8') as f:
         for lineno, line in enumerate(f, 1):
             if not line.strip():
@@ -582,9 +613,15 @@ def _score_dir(evaluator: SourceEvaluator, run_dir: str) -> int:
                                 'error': 'row is not a JSON object',
                                 'action': 'skipped'})
                 continue
-            scored = _score_row(evaluator, row, defects, lineno)
+            row = completed_row(row, records)
+            forum_rows += is_forum_source(row)
+            scored = _score_row(evaluator, row, defects, lineno, corroborated)
             if scored is not None:
                 scores.append(scored)
+    # a damaged record file leaves the label on; it is no source row defect
+    if lead_problem and forum_rows:
+        print(f'NOTE: {lead_problem}; forum sources are scored as not corroborated',
+              file=sys.stderr)
 
     average = (round(sum(s['overall_score'] for s in scores) / len(scores), 2)
                if scores else None)
@@ -597,8 +634,10 @@ def _score_dir(evaluator: SourceEvaluator, run_dir: str) -> int:
     }))
     if defects:
         described = '; '.join(
-            (f'source {d["source_id"]}' if d['source_id'] is not None
-             else 'row') + f' (line {d["line"]}): {d["error"]} [{d["action"]}]'
+            ('' if d['line'] is None else
+             (f'source {d["source_id"]}' if d['source_id'] is not None
+              else 'row') + f' (line {d["line"]}): ')
+            + f'{d["error"]} [{d["action"]}]'
             for d in defects)
         print(json.dumps({
             'error': f'{sources_path}: {len(defects)} row defect(s): '
@@ -648,6 +687,9 @@ Exit codes:
         except ValueError as exc:
             print(json.dumps({'error': f'--date: {exc}'}), file=sys.stderr)
             return 1
+        if is_reddit_url(args.url):
+            # a bare URL has no lead records, so it cannot show corroboration
+            score = _rate_forum(score, False)
         print(json.dumps(_score_to_dict(
             score, args.url, title,
             evaluator._extract_domain(args.url))))

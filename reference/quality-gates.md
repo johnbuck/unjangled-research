@@ -14,13 +14,16 @@ python3 scripts/verify_citations.py --report [path]
 - URL reachability (entries without a DOI verify by URL)
 - Flags suspicious entries (recent year without DOI, no URL, failed verification)
 
-**Exit codes:** 0 = no suspicious citations and at least half the entries
-verified; 1 = any suspicious citation, fewer than half verified, no
-bibliography section, or an unreadable report; 4 = no network: citations
-could not be checked (every URL and DOI attempt failed with a network
-error and no entry is suspicious — see the gate chain's step 11 for what
-the agent does). `--strict` additionally fails when any entry verified by
-neither DOI nor URL.
+**Exit codes:** 0 = no suspicious citations and at least half the checkable
+entries verified (an entry with a DOI or an http(s) URL); 1 = any suspicious
+citation, fewer than half the checkable entries verified, no bibliography
+section, or an unreadable report; 4 = no network: citations could not be
+checked (every URL and DOI attempt failed with a network error and no entry
+is suspicious — see the gate chain's step 11 for what the agent does).
+`--strict` additionally fails when any checkable entry verified by neither
+DOI nor URL. An entry whose only locator is not http(s) — a local `file://`
+path — is not checked: never suspicious, never counted unverified, and left
+out of the half-verified share (the gate chain's step 11 says it in full).
 
 **On suspicious citations:** Review flagged, remove/replace fabricated, re-run until clean.
 
@@ -224,9 +227,10 @@ the runner's NOTE lines, so it must stay on one line. It exits 0 only
 when every applicable step passes; exit 1 names the first failing step, its
 exit code, and the repair the gate's own output names. Every invocation runs
 the chain from step 1 and reports the retry count (the retry rule below:
-re-run the one command after a fix; maximum 3 retry cycles). The commands
-below remain the canonical chain — the runner executes them and the
-doc-truth tests pin the runner to this section.
+re-run the one command after a fix; at most 3 counted retry cycles and 10
+failed runs, and once either is used up the runner refuses to run again —
+the rule after step 15 says what counts and who decides). The commands below remain the canonical chain — the runner
+executes them and the doc-truth tests pin the runner to this section.
 
 Every command in steps 1–8 and step 12 reads its stores through one shared,
 line-numbered reader. A store line that is not valid JSON or not a JSON
@@ -299,12 +303,45 @@ write a fresh map.
    python3 scripts/citation_manager.py renumber-report --dir <run_dir>
    ```
 
-   Exit 0 = ok (markers rewritten, bibliography regenerated, new map saved).
-   Exit 1 = report not found, no saved map, a damaged display-number map
-   (the rule above the steps), no extraction rows in
-   `claims.jsonl`, cited source ids not registered, stale markers, or claims
-   that no longer match the report — the error names the step to re-run
-   (`extract` then `link`); nothing is written on exit 1.
+    Exit 0 = ok (markers rewritten, bibliography regenerated, new map saved).
+    Exit 1 = report not found, no saved map, a damaged display-number map
+    (the rule above the steps), no extraction rows in
+    `claims.jsonl`, cited source ids not registered, stale markers, claims
+    that no longer match the report — the error names the step to re-run
+    (`extract` then `link`) — or a bibliography out of step with the saved
+    map (below); nothing is written on exit 1.
+
+    A bibliography out of step with the map means this: the report's
+    existing entry at a cited source's old number names another source
+    than the map gives that number. It happens when the draft's
+    bibliography was written in another order than the sources were
+    registered, or when a number was guessed for a source registered
+    late (the map numbers it after every source already registered,
+    cited or not). The report's `[N]` markers were then written against
+    a numbering `display_numbers.json` does not share, and renumbering
+    would write the wrong source under that number, so the step stops.
+    Its one error line names every such `[N]`, the source the report's
+    entry lists (with the number the map gives that source), the source
+    the records give that number, and the repair: make the report and
+    the map agree, then re-run the chain from step 1 — either cite each
+    source under the number the map gives it and delete the hand-written
+    entry (this step writes the bibliography), or, when the report's own
+    numbering is the intended one, correct `display_numbers.json` (its
+    keys are the sources' ids in `sources.jsonl`) so each
+    `[N]` names the source the report's entry `[N]` names, then re-run
+    `extract` and `link`. A bibliography this step wrote never trips it,
+    on a re-run, after a new source is registered or after citations are
+    reordered: every entry it writes carries its source's own locator,
+    whatever the scheme (`file://` included). The comparison reads one
+    source in different spellings as one source: `http` and `https`,
+    `www.`, a trailing slash, tracking parameters, a fragment, the
+    default port, percent-encoding (`%C3%A9` and `é`), the `doi:` and
+    `doi.org` forms and a DOI's letter case, and an arXiv abstract, PDF
+    or versioned address. Addresses it cannot know are one page (a
+    redirect, a short link, an archived copy, a publisher page and its
+    DOI) are different sources: the step stops and the error line names
+    both, and the repair is to give the entry the registered source's
+    own address.
 
 5. **Numbering — export the bibliography** — print the bibliography numbered
    by the saved map; its output matches the renumbered report's section:
@@ -404,6 +441,8 @@ write a fresh map.
    reason recorded stands, and a re-run with another reason writes nothing
    — its WARN says so). Without
    `--manifest` the contested-facets gate is skipped, so always pass it.
+   The placeholder and truncation checks do not read a forum source's
+   entry line: its title is the poster's wording.
 
 10. **Readability gate** — citation density and prose grade over the body
     before the bibliography; pipeline-internals leakage over the whole
@@ -424,15 +463,30 @@ write a fresh map.
     python3 scripts/verify_citations.py --report <run_dir>/report.md
     ```
 
-    Exit 0 = no suspicious citations and at least half the entries
-    verified; exit 1 = any suspicious citation, fewer than half verified,
+    Exit 0 = no suspicious citations and at least half the checkable
+    entries verified (an entry with a DOI or an http(s) URL); exit 1 = any
+    suspicious citation, fewer than half the checkable entries verified,
     no bibliography, or an unreadable report; exit 4 = no network:
     citations could not be checked — the run had at least one URL or DOI
     to check, every attempt failed with a network error, and no entry is
     suspicious (research runs and the citation gates need outbound
     internet access). A suspicious entry keeps exit 1 even without a
     network: fix it as for any gate failure. `--strict` would
-    additionally fail any entry verified by neither DOI nor URL.
+    additionally fail any checkable entry verified by neither DOI nor URL.
+
+    An entry whose only locator is not http(s) — a local `file://` path,
+    as a run's own artifact has — is not checked: nothing is fetched for
+    it, the summary counts it under `Not checked`, and it is never
+    suspicious, never counted unverified, and left out of the
+    "at least half verified" share; `--strict` does not fail on it. The
+    second checker (step 12) skips the same source the same way. The
+    offline title and year rules still read such an entry — a
+    placeholder title or a future year is suspicious here as on any
+    entry — and an entry with no locator at all is still suspicious.
+
+    A reddit.com entry is never requested. It counts as verified by its
+    saved snapshot (the summary adds `Snapshot Verified: n/N`), its title
+    is not judged, and step 12 does the checking.
 
     On exit 4 the report is still delivered, clearly labelled. Add the
     line
@@ -445,24 +499,33 @@ write a fresh map.
     `run_manifest.json`: set it when `qa_notes` is null, else append it
     after `; `. Keep going through steps 12–15 and delivery, and tell
     the user. Do not retry, re-run the chain or rewrite the report:
-    exit 4 does not count toward the 3-retry rule, and adding the note
+    exit 4 does not count toward either retry limit, and adding the note
     does not send the chain back to step 1.
 
 12. **Quote fidelity** — check every stored direct quote of each *cited*
     source against the fetched page text of its source (tags stripped,
     entities decoded, whitespace and quote characters normalised; quotes
-    under 20 characters are counted as skipped). Only the sources in the
-    run's `display_numbers.json` — the cited set `renumber-report` writes —
-    are fetched; a registered source the report never cites is not fetched
-    and is counted as `uncited (not checked)`. Without
-    `display_numbers.json` every registered source is checked and the run
-    prints a NOTE that it could not tell cited from uncited sources
+    under 20 characters are counted as skipped). A quote that misses is
+    compared once more with markdown marks — `**`, `__` and backticks —
+    stripped from both sides, so a quote copied from rendered markdown
+    (`…in **2024**.`) still matches the page's `…in 2024.`; words are
+    never removed, so a quote with different words is still a miss. Only
+    the sources in the run's `display_numbers.json` — the cited set
+    `renumber-report` writes — are fetched; a registered source the report
+    never cites is not fetched and is counted as `uncited (not checked)`.
+    Without `display_numbers.json` every registered source is checked and
+    the run prints a NOTE that it could not tell cited from uncited sources
     (`renumber-report` writes the map). Each miss is named on its own
     line: a quote not found prints one `ERROR:` line with the display
     number, the title, the URL and the quote's first 80 characters —
     correct or remove that quote; an unreachable source prints a `NOTE:`
     line with its reason. Plain-text output carries no hex ids; `--json`
-    keeps them.
+    keeps them. To remove a badly cut quote, take its id from
+    `evidence_store.py list --dir <run_dir>` (or `miss_ids` in the `--json`
+    output) and run `evidence_store.py remove --dir <run_dir> --id <id>`,
+    which names each row it removed; add the quote again correctly if the
+    report still needs it, then re-run the chain. Never edit
+    `evidence.jsonl` with a script of your own.
 
     The fetched text is saved as a run artifact: each reachable cited
     source's page text is written to `<run_dir>/snapshots/<source_id>.txt`
@@ -477,6 +540,13 @@ write a fresh map.
     is reported as covered (a `NOTE:` line saying its quotes were checked
     against the saved snapshot); `--json` result rows carry the snapshot
     file the check used.
+
+    A forum source (`source_type: forum`) is never fetched: its quotes are
+    checked against the snapshot `forum_ingest.py` saved, and a `NOTE:`
+    line says so. A cited forum source with no snapshot is exit 1, with one
+    `ERROR:` line naming it; the repair is to run `forum_ingest.py` on its
+    raw capture. A reddit.com link registered as another type is not
+    fetched either: without a snapshot it is reported unreachable.
 
     ```bash
     python3 scripts/verify_citations_v2.py --dir <run_dir>
@@ -552,11 +622,21 @@ the gates name the repair — fix the specific issue in the report or the run
 folder, and re-run the chain from step 1 (any report edit needs the numbering
 and claim-support blocks again). Never renumber markers or edit the
 bibliography by hand: `renumber-report` reads the markers through the saved
-map, and a hand edit desynchronises them. Maximum 3 retry cycles; if still
-failing after 3 cycles: STOP and report the issues to the user. The citation
-verifiers' no-network result (exit 4) is not a gate failure: it does not
-count toward the 3 cycles, and adding its note under the report's title does
-not send the chain back to step 1 (step 11 lists the exit-4 steps).
+map, and a hand edit desynchronises them.
+
+A retry cycle counts only when the chain fails at the same step as the
+failure before it, or an earlier one. A failure at a later step than
+before is progress and does not count. Maximum 3 counted retry cycles, and
+10 failed runs in all whatever the steps: at either limit STOP and report
+the issues to the user. The runner makes that a hard stop: once a limit is
+reached, its next invocation exits 1 before any gate runs and prints one
+`ERROR:` line, because the operator must decide what happens next. Both
+counts live in `<run_dir>/gate_chain.json`; removing that file allows
+another round of attempts, and an agent must not remove it without the
+operator's go-ahead. A passing run clears both. The citation verifiers'
+no-network result (exit 4) is not a gate failure: it counts toward neither
+limit, and adding its note under the report's title does not send the
+chain back to step 1 (step 11 lists the exit-4 steps).
 
 **Do NOT skip validation.** Every report must pass every gate that applies
 to the outputs chosen at intake before delivery.

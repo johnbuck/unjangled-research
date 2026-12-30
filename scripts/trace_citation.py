@@ -23,6 +23,12 @@ by registration order and says so in a NOTE naming the command that
 writes the map (the same NOTE the citation verifier prints, adapted to
 the walker's action).
 
+A forum source also prints its provenance line, each raw capture file
+with its sha256, and how many leads leads.jsonl records for it and found,
+with whether the label is on. A capture that is gone or changed, a missing
+snapshot or a damaged leads.jsonl is named in a NOTE, and the walk still
+exits 0. Its address is never requested.
+
 Plain output identifies sources and evidence rows by display number,
 title, URL, quote and locator -- never by hex id. The snapshot line
 prints the file path (whose name is the source id) and a shortened
@@ -47,6 +53,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 
 # The snapshot read path and the snapshot file-name convention are the
@@ -57,6 +64,10 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+from forum_sources import (FORUM_LABEL, RAW_FILE_RE, completed_row,  # noqa: E402
+                           corroborated_source_ids, is_forum_source,
+                           latest_leads, provenance_line, read_leads,
+                           read_thread_records)
 from jsonl_helpers import StoreLineError, read_jsonl_objects  # noqa: E402
 from verify_citations_v2 import read_snapshot, snapshot_rel_path  # noqa: E402
 
@@ -106,6 +117,49 @@ def invert_display_map(sid_to_num: dict) -> "dict[int, str]":
     return num_to_sid
 
 
+def header_captures(snapshot_text: str) -> "list[tuple[str, str]]":
+    """[(file, sha256)] of the raw capture lines in a snapshot's header: the
+    captures of the latest write, where the row keeps the first one's."""
+    header = snapshot_text.split('\n\n', 1)[0]
+    return re.findall(r'^raw capture: (\S+) sha256=([0-9a-f]{64})$', header, re.MULTILINE)
+
+
+def raw_captures(run_dir: str, src: dict, snapshot_text: "str | None" = None
+                 ) -> "list[tuple[str, str, str | None]]":
+    """[(file, recorded sha256, note or None)] for the raw capture files a
+    forum row's provenance records and its snapshot header names. Only a name
+    in the schema's shape is opened."""
+    recorded = {}
+    provenance = src.get('provenance')
+    if isinstance(provenance, dict):
+        files, digests = provenance.get('raw_files'), provenance.get('raw_sha256')
+        if isinstance(files, list) and isinstance(digests, list):
+            recorded = {str(n): str(d) for n, d in zip(files, digests)}
+    for name, digest in header_captures(snapshot_text or ''):
+        recorded.setdefault(name, digest)
+    found = []
+    for name, digest in recorded.items():
+        note = None
+        if not RAW_FILE_RE.match(name):
+            note = (f'NOTE: "{name}" is not a raw capture file name — fix '
+                    'provenance.raw_files in sources.jsonl')
+        else:
+            try:
+                with open(os.path.join(run_dir, name), 'rb') as f:
+                    actual = hashlib.sha256(f.read()).hexdigest()
+            except OSError:
+                note = (f'NOTE: raw capture {name} is missing or unreadable — '
+                        'restore it from a copy of the run folder; its sha256 '
+                        'is on record')
+            else:
+                if actual != digest:
+                    note = (f'NOTE: raw capture {name} no longer matches its '
+                            'recorded sha256 — restore it from a copy of the '
+                            'run folder; the file changed after it was saved')
+        found.append((name, digest, note))
+    return found
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         prog='trace_citation',
@@ -129,6 +183,10 @@ no longer matches its ledger row's sha256 is named in a NOTE. Plain
 output carries no hex ids; the snapshot line prints the file path and
 a shortened sha256, and --json keeps source_id, evidence_id and the
 full content hash.
+
+A forum source also prints its provenance line, raw capture files and
+lead counts; a missing snapshot, a missing or changed capture or a
+damaged leads.jsonl is a NOTE, exit 0.
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--dir', required=True, help='Run directory')
@@ -260,6 +318,26 @@ full content hash.
                          'copy changed after the row was written; the row '
                          'above is the fetch-time record')
 
+    # A forum source is never requested, so its walk ends in the run
+    # folder: the saved copy, the provenance line and the raw captures.
+    src = completed_row(src, read_thread_records(args.dir))
+    forum = is_forum_source(src)
+    captures = (raw_captures(args.dir, src, snap_text if snap_row else None)
+                if forum else [])
+    leads, corroborated, lead_problem = [], False, None
+    if forum:
+        lead_rows, lead_problem = read_leads(args.dir)
+        leads = latest_leads(lead_rows).get(sid, [])
+        corroborated = sid in corroborated_source_ids(lead_rows, args.dir)
+    lead_note = (f'NOTE: {lead_problem}; the source counts as not corroborated '
+                 '— fix or remove that line' if lead_problem else None)
+    no_snapshot_note = ('no snapshot saved for this forum source — run '
+                        'forum_ingest.py on its raw capture' if forum
+                        else 'no snapshot saved (run predates snapshots)')
+    if forum and file_note is not None:
+        refresh = '' if snap_text is None else ' --refresh'
+        file_note += f'; run forum_ingest.py{refresh} on its raw capture'
+
     url = src.get('raw_url') or src.get('canonical_locator', '') or ''
     title = src.get('title') or '(untitled)'
     registered = src.get('registered_at') or '(not recorded)'
@@ -286,10 +364,21 @@ full content hash.
             'snapshot': snap_row,
         }
         if snap_row is None:
-            report['snapshot_note'] = 'no snapshot saved (run predates snapshots)'
-            emit_note('NOTE: no snapshot saved (run predates snapshots)')
+            report['snapshot_note'] = no_snapshot_note
+            emit_note(f'NOTE: {no_snapshot_note}')
         elif file_note is not None:
             emit_note(file_note)
+        if forum:
+            report['forum'] = {'provenance': src.get('provenance'),
+                               'provenance_line': provenance_line(src),
+                               'label': None if corroborated else FORUM_LABEL,
+                               'corroborated': corroborated,
+                               'leads': leads}
+            for _name, _digest, note in captures:
+                if note is not None:
+                    emit_note(note)
+            if lead_note:
+                emit_note(lead_note)
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(f'[{args.citation}] {title} ({url or "no URL"})')
@@ -305,6 +394,8 @@ full content hash.
                 print(f'         "{quote}"')
         else:
             print('    evidence: no rows cite this source')
+        if forum:
+            print('    forum: archive snapshot (reddit.com is never requested)')
         if snap_row is not None:
             print(f'    snapshot: {snap_file}')
             print(f'    fetched: {snap_row.get("fetched_at", "(not recorded)")}')
@@ -313,8 +404,24 @@ full content hash.
                 emit_note(file_note)
         else:
             print('    snapshot: none saved for this run')
-            print(f'    live URL: {url or "no URL"}')
-            emit_note('NOTE: no snapshot saved (run predates snapshots)')
+            if not forum:
+                print(f'    live URL: {url or "no URL"}')
+            emit_note(f'NOTE: {no_snapshot_note}')
+        if forum:
+            print(f'    provenance: {provenance_line(src)}')
+            for name, digest, note in captures:
+                if note is None:
+                    print(f'    raw capture: {name} (sha256 {short_sha(digest)})')
+                else:
+                    emit_note(note)
+            found = sum(row.get('outcome') == 'found' for row in leads)
+            recorded = (f'{len(leads)} recorded, {found} found' if leads
+                        else 'none recorded')
+            state = ('corroborated, no label' if corroborated
+                     else 'not corroborated, label on')
+            print(f'    leads: {recorded} — {state}')
+            if lead_note:
+                emit_note(lead_note)
     sys.exit(0)
 
 

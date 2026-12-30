@@ -79,6 +79,7 @@ from bibliography import (  # noqa: E402
     rename_message,
     split_bibliography,
 )
+from forum_sources import FORUM_LABEL, without_forum_entries  # noqa: E402
 
 # A Perspectives/Debate section heading (level 2) contains one of these.
 PERSPECTIVES_HEADING_RE = re.compile(
@@ -539,8 +540,9 @@ class ReportValidator:
             (r'and so on', 'Phrase "and so on"'),
         ]
 
+        written = without_forum_entries(section)
         for pattern_re, description in truncation_patterns:
-            if re.search(pattern_re, section, re.IGNORECASE):
+            if re.search(pattern_re, written, re.IGNORECASE):
                 self.errors.append(f"⚠️ CRITICAL: Bibliography contains truncation placeholder: {description}")
                 self.errors.append(f"   This makes the report UNUSABLE - complete bibliography required")
                 return False
@@ -590,9 +592,10 @@ class ReportValidator:
             '[placeholder]', '[TODO]', '[TBD]'
         ]
 
+        written = without_forum_entries(self.content)
         found_placeholders = []
         for placeholder in placeholders:
-            if placeholder in self.content:
+            if placeholder in written:
                 found_placeholders.append(placeholder)
 
         if found_placeholders:
@@ -612,8 +615,9 @@ class ReportValidator:
             (r'comprehensive.*word document that continues', 'Pattern "comprehensive...document that continues"'),
         ]
 
+        written = without_forum_entries(self.content)
         for pattern_re, description in truncation_patterns:
-            if re.search(pattern_re, self.content, re.IGNORECASE):
+            if re.search(pattern_re, written, re.IGNORECASE):
                 self.errors.append(f"⚠️ CRITICAL: Content truncation detected: {description}")
                 self.errors.append(f"   Report is INCOMPLETE and UNUSABLE - regenerate with progressive assembly")
                 return False
@@ -667,16 +671,24 @@ class ReportValidator:
         if section is None:
             return True  # Already caught in bibliography check
 
-        source_count = len({n for n, _rest in parse_entries(section)})
+        entries = list(parse_entries(section))
+        labelled = {n for n, rest in entries if FORUM_LABEL in rest}
+        source_count = len({n for n, _rest in entries} - labelled)
         floor = self.spec["min_sources"]
 
         if source_count >= floor:
             return True
 
+        uncounted = ""
+        if labelled:
+            one = len(labelled) == 1
+            uncounted = (f"; {len(labelled)} forum source{'' if one else 's'} "
+                         f"not fully corroborated {'does' if one else 'do'} not count")
+
         if not self.allow_below_floor:
             self.errors.append(
                 f"Only {source_count} sources for {self.fmt} "
-                f"(floor: ≥{floor}); add sources, or pass "
+                f"(floor: ≥{floor}{uncounted}); add sources, or pass "
                 '--allow-below-floor "<reason>" to deliver below the '
                 "floor with a recorded justification"
             )
@@ -686,7 +698,7 @@ class ReportValidator:
         if self.manifest_path is None:
             self.warnings.append(
                 f"Only {source_count} sources for {self.fmt} "
-                f"(floor: ≥{floor}) — {note} (unrecorded: no --manifest "
+                f"(floor: ≥{floor}{uncounted}) — {note} (unrecorded: no --manifest "
                 "given, so the justification is not in run_manifest.json)"
             )
             return True
@@ -762,7 +774,7 @@ class ReportValidator:
             where = "recorded in run_manifest.json qa_notes"
         self.warnings.append(
             f"Only {source_count} sources for {self.fmt} "
-            f"(floor: ≥{floor}) — {note} ({where})"
+            f"(floor: ≥{floor}{uncounted}) — {note} ({where})"
         )
         return True
 

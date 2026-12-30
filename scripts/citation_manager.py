@@ -6,6 +6,7 @@ CLI subcommands:
   init-run             Create run_manifest.json + empty artifact JSONL files
   set-contested-facets Record contested facets on an existing run manifest
   register-source      Append a source to sources.jsonl, return source_id
+  set-title            Correct the title of a registered source
   assign-display-numbers  Generate stable_id -> display_number mapping
   export-bibliography   Render bibliography from sources.jsonl
   renumber-report       Renumber the report's citations in cited order
@@ -38,7 +39,14 @@ Full numbering flow (epic 3 documents this sequence):
     claims.jsonl does not match the report (re-run extract and link) or
     when the report's bibliography heading is a misnamed one — a
     near-miss such as "## References" (rename it as the error line
-    says) — or when it has two source lists (keep one);
+    says) — or when it has two source lists (keep one), or when the
+    report's bibliography disagrees with the saved map: its entry at a
+    number names another source than the map gives that number, so the
+    report's [N] markers were written against a numbering the map does
+    not share. One error line names every such number, the source the
+    report lists, the source the records give and the repair. A
+    bibliography renumber-report wrote never trips it; any scheme://
+    locator (file:// included) is read as an entry's URL;
   - assign-display-numbers keeps every saved number and only appends
     newly registered sources, so a source added after renumbering gets
     the next free number to cite it with;
@@ -66,7 +74,8 @@ Full numbering flow (epic 3 documents this sequence):
   missing map is still "no map saved", each command's rule for that as
   before (registration order; renumber-report's not-found error).
 
-All state is append-only JSONL. No mutable citation numbers in state files.
+State is append-only JSONL; set-title is the one command that rewrites
+a stored row. No mutable citation numbers in state files.
 """
 
 try:
@@ -82,7 +91,7 @@ import re
 import sys
 import tempfile
 from datetime import datetime, timezone
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 # Shared bibliography rule (E1-R1) for splitting the report and matching
 # citation markers. CITATION_RE finds the [N] / [N, M] groups; mask_code
@@ -102,6 +111,10 @@ from bibliography import (  # noqa: E402
     rename_message,
     split_bibliography,
 )
+from forum_sources import (FORUM_TYPE, completed_row,  # noqa: E402
+                           corroborated_source_ids, forum_entry,
+                           is_forum_entry, is_forum_source, is_reddit_url,
+                           provenance_problem, read_leads, read_thread_records)
 from jsonl_helpers import (  # noqa: E402
     DisplayMapError,
     append_jsonl,
@@ -111,6 +124,7 @@ from jsonl_helpers import (  # noqa: E402
     read_display_map,
     read_jsonl_guarded,
     require_run_dir,
+    rewrite_jsonl,
 )
 
 DISPLAY_MAP_FILENAME = 'display_numbers.json'
@@ -546,6 +560,33 @@ def cmd_set_contested_facets(args: argparse.Namespace) -> None:
         print(f'Recorded contested facets in {manifest_path}: none ([])')
 
 
+def build_source_row(source_id: str, canonical: str, raw_url: str, *,
+                     title: str = '', authors=None, year=None,
+                     published_at=None, source_type: str = 'web',
+                     metadata_status: str = 'unverified',
+                     publisher: "str | None" = None,
+                     provenance: "dict | None" = None) -> dict:
+    """One sources.jsonl row, the shape register-source and forum_ingest
+    both write. ``publisher`` and ``provenance`` appear only when set."""
+    row = {
+        'source_id': source_id,
+        'canonical_locator': canonical,
+        'raw_url': raw_url,
+        'title': title,
+        'authors': authors,
+        'year': year,
+        'published_at': published_at,
+        'source_type': source_type,
+        'metadata_status': metadata_status,
+        'registered_at': datetime.now(timezone.utc).isoformat(),
+    }
+    if publisher is not None:
+        row['publisher'] = publisher
+    if provenance is not None:
+        row['provenance'] = provenance
+    return row
+
+
 def cmd_register_source(args: argparse.Namespace) -> None:
     """Register a source, append to sources.jsonl, print source_id."""
     data = parse_json_arg(
@@ -580,6 +621,17 @@ def cmd_register_source(args: argparse.Namespace) -> None:
     publisher = publisher_in if isinstance(publisher_in, str) \
         and publisher_in.strip() else None
 
+    # provenance belongs to a forum source only; anywhere else it is
+    # refused rather than dropped without a word.
+    provenance = data.get('provenance')
+    if provenance is not None:
+        if data.get('source_type') != FORUM_TYPE:
+            _fail(f'provenance is only for "source_type": "{FORUM_TYPE}"; '
+                  'remove it, or register the source as that type')
+        problem = provenance_problem(provenance)
+        if problem:
+            _fail(problem)
+
     require_run_dir(args.dir)
     sources_path = os.path.join(args.dir, 'sources.jsonl')
 
@@ -594,21 +646,16 @@ def cmd_register_source(args: argparse.Namespace) -> None:
             }))
             return
 
-    source = {
-        'source_id': source_id,
-        'canonical_locator': canonical,
-        'raw_url': raw_url,
-        'title': data.get('title', ''),
-        'authors': data.get('authors'),
-        'year': data.get('year'),
-        'published_at': data.get('published_at'),
-        'source_type': data.get('source_type', 'web'),
-        'metadata_status': data.get('metadata_status', 'unverified'),
-        'registered_at': datetime.now(timezone.utc).isoformat(),
-    }
-    if publisher is not None:
-        source['publisher'] = publisher
-    append_jsonl(sources_path, source)
+    append_jsonl(sources_path, build_source_row(
+        source_id, canonical, raw_url,
+        title=data.get('title', ''),
+        authors=data.get('authors'),
+        year=data.get('year'),
+        published_at=data.get('published_at'),
+        source_type=data.get('source_type', 'web'),
+        metadata_status=data.get('metadata_status', 'unverified'),
+        publisher=publisher,
+        provenance=provenance))
     out = {
         'status': 'registered',
         'source_id': source_id,
@@ -628,7 +675,9 @@ def cmd_register_source(args: argparse.Namespace) -> None:
         has_author = any(str(a).strip() for a in authors)
     else:
         has_author = False
-    if not has_author and publisher is None:
+    if not has_author and publisher is None \
+            and not (data.get('source_type') == FORUM_TYPE
+                     and is_reddit_url(raw_url)):
         # A repeat call for the same source returns "duplicate" and
         # stores nothing, so the advice is for the registrations to come.
         out['warning'] = ('registered with neither authors nor a '
@@ -638,6 +687,41 @@ def cmd_register_source(args: argparse.Namespace) -> None:
                           '"publisher" in --json when registering each '
                           'source')
     print(json.dumps(out))
+
+
+def cmd_set_title(args: argparse.Namespace) -> None:
+    """Correct the title of one registered source. The source_id, its
+    locator and every other field and row stay as they are."""
+    title = ' '.join(args.title.split())
+    if not title:
+        _fail('--title is required as a non-empty string')
+    try:
+        title.encode('utf-8')
+    except UnicodeEncodeError:
+        _fail('--title contains bytes that are not valid UTF-8')
+    require_run_dir(args.dir)
+    sources_path = os.path.join(args.dir, 'sources.jsonl')
+    rows = read_jsonl_guarded(sources_path, 'set-title')
+    old = [r for r in rows if r.get('source_id') == args.source_id]
+    if not old:
+        _fail(f'source_id {args.source_id!r} is not registered in '
+              'sources.jsonl; register-source prints the id, also when it '
+              'answers "duplicate"')
+    try:
+        rewrite_jsonl(
+            sources_path,
+            lambda row: {**row, 'title': title}
+            if row.get('source_id') == args.source_id else row)
+    except OSError as exc:
+        _fail(f'{sources_path} could not be written ({exc.strerror or exc}); '
+              'the title was not changed — fix its permissions or free some '
+              'space, then run set-title again')
+    print(json.dumps({
+        'status': 'updated',
+        'source_id': args.source_id,
+        'old_title': old[0].get('title', ''),
+        'title': title,
+    }, ensure_ascii=False))
 
 
 def extend_display_map(saved: dict[str, int], sources: list[dict]) -> dict[str, int]:
@@ -729,8 +813,10 @@ def cmd_assign_display_numbers(args: argparse.Namespace) -> None:
 # author, year, title, publisher or URL.
 _PRIOR_YEAR_RE = re.compile(r'\((\d{4}|n\.d\.)\)')
 
-# The locators a prior entry's last token can carry to count as its URL.
-_PRIOR_URL_RE = re.compile(r'^(?:https?://|doi:|arxiv:)')
+# The locators a prior entry's last token can carry to count as its URL:
+# any scheme followed by '://' (https, file, ftp, s3, ...), and the bare
+# doi:/arxiv: forms.
+_PRIOR_URL_RE = re.compile(r'^(?:[A-Za-z][A-Za-z0-9+.\-]*://|doi:|arxiv:)')
 
 # A quoted title's closing quote: followed by the '.' the export form
 # writes after it, or by the end of the entry.
@@ -744,22 +830,121 @@ def _locator_key(locator: str) -> str:
     return re.sub(r'^(?:https?://)?(?:www\.)?', '', key)
 
 
+_CMP_DOI_RE = re.compile(
+    r'^(?:(?:https?://)?(?:www\.)?(?:dx\.)?doi\.org/|doi:)?(10\.\d{4,9}/.+)$',
+    re.IGNORECASE)
+_CMP_ARXIV_ID = r'(\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})'
+_CMP_ARXIV_ID_RE = re.compile(r'^arxiv:' + _CMP_ARXIV_ID + r'(?:v\d+)?$',
+                              re.IGNORECASE)
+_CMP_ARXIV_PATH_RE = re.compile(r'^/(?:abs|pdf)/(.+?)(?:v\d+)?(?:\.pdf)?/?$',
+                                re.IGNORECASE)
+_CMP_DEFAULT_PORTS = {'http': 80, 'https': 443}
+
+
+def _identity_key(locator: str) -> str:
+    """Compare form that names the work, not its spelling, used only to
+    decide whether a report's entry and a registry row name the same
+    source (never to register or number one; canonicalize_locator and
+    source ids are untouched). Beyond _locator_key it treats these as
+    one source: DOI letter case and a percent-encoded DOI or path
+    (``%C3%A9`` and ``é``, ``%7E`` and ``~``, any hex case), the
+    ``doi:``, ``doi.org`` and ``dx.doi.org`` forms, an arXiv abstract,
+    PDF and versioned address (``abs/ID``, ``pdf/IDvN.pdf``, ``arxiv:ID``,
+    any arxiv.org host), and a default port. Addresses that differ in
+    host, path or query value stay different sources."""
+    text = locator.strip()
+    m = _CMP_DOI_RE.match(text)
+    if m:
+        return 'doi:' + unquote(m.group(1)).rstrip('.').lower()
+    m = _CMP_ARXIV_ID_RE.match(text)
+    if m:
+        return 'arxiv:' + m.group(1).lower()
+    if '://' not in text:
+        text = 'https://' + text
+    parsed = urlparse(text)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or '').lower()
+    if scheme in ('http', 'https'):
+        if host.startswith('www.'):
+            host = host[4:]
+        if host.endswith('arxiv.org'):
+            m = _CMP_ARXIV_PATH_RE.match(unquote(parsed.path))
+            if m:
+                return 'arxiv:' + m.group(1).lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port and port != _CMP_DEFAULT_PORTS[scheme]:
+            host = f'{host}:{port}'
+        prefix = host
+    else:
+        prefix = f'{scheme}://{host}'
+    path = unquote(parsed.path).rstrip('/')
+    pairs = sorted(unquote(part) for part in parsed.query.split('&')
+                   if part and part.split('=', 1)[0].lower()
+                   not in TRACKING_PARAMS)
+    query = '?' + '&'.join(pairs) if pairs else ''
+    return f'{prefix}{path}{query}'
+
+
+def _locator_keys(locator: str) -> set:
+    """Every compare form of one locator: the existing key and the
+    identity key. Two locators name one source when any key is shared."""
+    return {_locator_key(locator), _identity_key(locator)}
+
+
+def _row_locator_keys(src: dict) -> set:
+    """Compare forms of a registry row's locators (canonical first, then
+    raw). Empty when the row carries no locator."""
+    keys: set = set()
+    for v in (src.get('canonical_locator'), src.get('raw_url')):
+        if isinstance(v, str) and v.strip():
+            keys |= _locator_keys(v)
+    return keys
+
+
+# Sentence punctuation a hand-written entry may leave on its URL when the
+# line ends like prose ('... https://example.org/x.') or wraps the URL
+# in parentheses ('(https://example.org/x).'): the comparison tries the
+# URL without it as well, so such an entry still names its own source.
+_URL_TRAILING_PUNCT = '.,;)'
+
+
+def _prior_url_keys(prior_url: str) -> set:
+    """Compare forms of an old entry's URL: as written, and without
+    sentence punctuation at its end."""
+    keys = _locator_keys(prior_url)
+    trimmed = prior_url.rstrip(_URL_TRAILING_PUNCT)
+    if trimmed:
+        keys |= _locator_keys(trimmed)
+    return keys
+
+
+def _prior_names_other_source(prior: dict, src: dict) -> bool:
+    """True only when the old entry's URL and the registry row's locator
+    are both known and differ: the report's entry at that number names
+    another source than the records give it. An old entry without a URL,
+    or a row without a locator, cannot be told apart, so it is False."""
+    prior_url = (prior.get('url') or '').strip()
+    if not prior_url:
+        return False
+    row_keys = _row_locator_keys(src)
+    if not row_keys:
+        return False
+    return _prior_url_keys(prior_url).isdisjoint(row_keys)
+
+
 def _prior_describes_row(prior: dict, src: dict) -> bool:
     """True unless the old entry's URL names a different source than the
     registry row (E3-R7 mismatch guard). The old entry is found through
     the old display number; when that number was reused, or the authored
     list was out of step with the map, its author would otherwise be
     pasted onto another source. An old entry without a URL, or a row
-    without a locator, cannot be told apart and is trusted."""
-    prior_url = (prior.get('url') or '').strip()
-    if not prior_url:
-        return True
-    row_keys = {_locator_key(v) for v in (src.get('canonical_locator'),
-                                          src.get('raw_url'))
-                if isinstance(v, str) and v.strip()}
-    if not row_keys:
-        return True
-    return _locator_key(prior_url) in row_keys
+    without a locator, cannot be told apart and is trusted. A False
+    answer is also the mismatch renumber-report refuses on
+    (_prior_names_other_source)."""
+    return not _prior_names_other_source(prior, src)
 
 
 def _parse_prior_entry(text: str) -> dict:
@@ -770,13 +955,24 @@ def _parse_prior_entry(text: str) -> dict:
     Only the export/review form parses: an optional author segment, then
     a ``(YYYY)`` or ``(n.d.)`` group, then the title (``"…"`` quoted in
     the export form, bare in the review form), an optional publisher
-    segment and an optional URL. A line without the year group — ``[1]
+    segment and an optional URL. The URL is the last token when it
+    starts with any ``scheme://`` (``https``, ``file``, ``ftp``, ...) or
+    with ``doi:``/``arxiv:``; a local file's ``file://`` path is read
+    here like any web URL, never left in the publisher segment. A line
+    without the year group — ``[1]
     First. https://…`` or ``[1] GitHub. Joplin repo metrics, retrieved
     2026-10-06. https://…`` — carries no author E3-R7 recognises, so it
     parses to nothing and renumber takes every field from the row. Every
     value is '' when absent; the caller uses it row-wins, never-lose.
     """
     prior = {'author': '', 'year': '', 'title': '', 'publisher': '', 'url': ''}
+    # A forum entry has no year group; its title and permalink are still
+    # read, so the numbering mismatch guard covers it.
+    if is_forum_entry(text):
+        stripped = text.strip()
+        prior['title'] = stripped[1:stripped.find('"', 1)]
+        prior['url'] = stripped.split()[-1]
+        return prior
     m = _PRIOR_YEAR_RE.search(text)
     if m is None:
         return prior
@@ -820,7 +1016,8 @@ def _parse_prior_entry(text: str) -> dict:
     return prior
 
 
-def _format_bib_entry(number: int, src: dict, prior: "dict | None" = None) -> str:
+def _format_bib_entry(number: int, src: dict, prior: "dict | None" = None, *,
+                      corroborated: bool = False) -> str:
     """One bibliography entry: [N] Author (Year). "Title". Publisher. URL
 
     No markdown link (the renderer must read the title from the quoted
@@ -836,7 +1033,13 @@ def _format_bib_entry(number: int, src: dict, prior: "dict | None" = None) -> st
     reader could see before. A truthy ``authors`` that is neither a list
     nor a string renders no author instead of raising; a string is one
     author, rendered whole.
+
+    A forum source has its own entry form (forum_sources.forum_entry):
+    no author, and after the date the label, unless ``corroborated``, and
+    the provenance line.
     """
+    if is_forum_source(src):
+        return forum_entry(number, src, corroborated)
     keep = prior or {}
     authors = src.get('authors')
     author_str = ''
@@ -919,9 +1122,13 @@ def cmd_export_bibliography(args: argparse.Namespace) -> None:
     style = args.style
 
     if style == 'markdown':
+        corroborated = corroborated_source_ids(read_leads(args.dir)[0], args.dir)
+        records = read_thread_records(args.dir)
         lines = [STANDARD_HEADING, '']
         for src in unique:
-            lines.append(_format_bib_entry(numbering[src['source_id']], src))
+            lines.append(_format_bib_entry(
+                numbering[src['source_id']], completed_row(src, records),
+                corroborated=src['source_id'] in corroborated))
         print('\n'.join(lines))
 
     elif style == 'json':
@@ -980,6 +1187,69 @@ def _rewrite_markers(text: str, old_num_to_sid: dict, new_map: dict) -> tuple[st
     return ''.join(out), stale, count, cited
 
 
+def _source_label(src: dict) -> str:
+    """'<title> (<locator>)' as an error line names a source."""
+    url = (src.get('raw_url') or src.get('canonical_locator') or '').strip()
+    title = (src.get('title') or '').strip() or '(untitled)'
+    return f'{title} ({url})' if url else title
+
+
+def _mismatch_detail(old_num: int, prior: dict, row: dict,
+                     sources: "list[dict]",
+                     old_map: dict) -> "tuple[str, dict]":
+    """One bibliography/map mismatch: the clause the error line makes of
+    it, and the structured record beside it. The report's side is the
+    locator its entry carries. When a registered source has that
+    locator, the clause names that source and the number the map gives
+    it; otherwise the report's entry names no registered source."""
+    report_url = (prior.get('url') or '').strip()
+    keys = _prior_url_keys(report_url)
+    named = next((s for s in sources
+                  if not keys.isdisjoint(_row_locator_keys(s))), None)
+    if named is None:
+        report_side = (f'[{old_num}] the report lists no registered source '
+                       f'({report_url})')
+    else:
+        named_num = old_map.get(named.get('source_id'))
+        numbered = (f', which the map numbers [{named_num}]'
+                    if named_num is not None
+                    else ', which the map does not number')
+        report_side = (f'[{old_num}] the report lists '
+                       f'{_source_label(named)}{numbered}')
+    record = {
+        'number': old_num,
+        'report_url': report_url,
+        'report_source_id': named.get('source_id') if named else None,
+        'record_source_id': row.get('source_id'),
+        'record_title': (row.get('title') or '').strip(),
+        'record_url': (row.get('raw_url')
+                       or row.get('canonical_locator') or '').strip(),
+    }
+    clause = (f'{report_side}, and the map gives [{old_num}] to '
+              f'{_source_label(row)}')
+    return clause, record
+
+
+def _mismatch_error(details: "list[str]") -> str:
+    """The one error line a bibliography out of step with the map gets."""
+    return (
+        'the report\'s bibliography disagrees with the saved display-number '
+        'map: ' + '; '.join(details) + '. '
+        'The report\'s [N] markers were written against a numbering '
+        'display_numbers.json does not share (a list ordered differently '
+        'from the map, or a number guessed for a source registered late), '
+        'so renumbering would write the wrong source under that number; '
+        'nothing was written. Make the report and the map agree, then '
+        're-run the chain from step 1: either cite each source under the '
+        'number the map gives it and delete the hand-written entry '
+        '(renumber-report writes the bibliography), or, when the report\'s '
+        'own numbering is the intended one, correct display_numbers.json '
+        '-- its keys are the sources\' ids in sources.jsonl -- so each [N] '
+        'names the source the report\'s entry [N] names, then '
+        're-run extract and link'
+    )
+
+
 def cmd_renumber_report(args: argparse.Namespace) -> None:
     """Renumber the report's citations in cited order.
 
@@ -1006,6 +1276,25 @@ def cmd_renumber_report(args: argparse.Namespace) -> None:
     unreadable, or not a JSON object -- is refused before anything is
     written too: the report's markers are mapped through it, so a
     damaged map is one JSON error line and exit 1.
+
+    A bibliography out of step with that map is refused the same way.
+    The report's existing entry at a cited source's old number is read
+    through _parse_prior_entry; when its URL names another source than
+    the registry row the map gives that number, the report and the
+    records disagree about what [N] means (a list ordered differently
+    from the map, or a number guessed for a source registered late) and
+    renumbering would write the wrong source under it. One JSON error
+    line then names every such number, the source the report lists and
+    the source the records give, and the repair; exit 1 before the
+    report or the map is written. A bibliography this command wrote
+    never trips it: each entry carries the row's own locator. Any
+    scheme:// locator is read as an entry's URL, file:// included.
+    Two spellings of one address are one source (_identity_key: http and
+    https, www., a trailing slash, tracking parameters, a fragment, the
+    default port, percent-encoding, DOI letter case and the doi:/doi.org
+    forms, arXiv abstract/PDF/versioned addresses); addresses that
+    cannot be known to be one page (a redirect, a short link, an
+    archived copy) are different, and stop with the error above.
     """
     run_dir = args.dir
     report_path = args.report or os.path.join(run_dir, 'report.md')
@@ -1028,8 +1317,9 @@ def cmd_renumber_report(args: argparse.Namespace) -> None:
     new_map = cited_order_map(run_dir, 'renumber-report')  # exits 1 on bad claims data
 
     sources_path = os.path.join(run_dir, 'sources.jsonl')
+    sources = read_jsonl_guarded(sources_path, 'renumber-report')
     by_sid = {}
-    for src in read_jsonl_guarded(sources_path, 'renumber-report'):
+    for src in sources:
         by_sid.setdefault(src.get('source_id'), src)
 
     with open(report_path) as f:
@@ -1113,22 +1403,44 @@ def cmd_renumber_report(args: argparse.Namespace) -> None:
     # with — and only the (YYYY)/(n.d.) form parses (_parse_prior_entry);
     # other line shapes keep nothing, so 3.3's pinned outputs stand.
     prior_by_sid = {}
+    # An old entry whose URL names another source than the row the map
+    # gives that number: the report and the records disagree about what
+    # [N] means. Recorded for every cited source, refused below before
+    # any write; nothing is lent from such an entry either.
+    details: "list[str]" = []
+    mismatches: "list[dict]" = []
     if section is not None:
         old_entries: dict[int, str] = {}
         for num, rest in parse_entries(section):
             old_entries.setdefault(num, rest)
+        found = []
         for sid in new_map:
             old_num = old_map.get(sid)
             if old_num is not None and old_num in old_entries:
-                prior = _parse_prior_entry(old_entries[old_num])
-                # An old entry whose URL names another source (a reused
-                # number, an out-of-step list) lends nothing: never
-                # paste one source's author onto another.
-                if _prior_describes_row(prior, by_sid[sid]):
-                    prior_by_sid[sid] = prior
+                found.append((old_num, sid))
+        # Bibliography order, so the error reads top to bottom.
+        for old_num, sid in sorted(found):
+            prior = _parse_prior_entry(old_entries[old_num])
+            if _prior_describes_row(prior, by_sid[sid]):
+                prior_by_sid[sid] = prior
+            else:
+                detail, record = _mismatch_detail(
+                    old_num, prior, by_sid[sid], sources, old_map)
+                details.append(detail)
+                mismatches.append(record)
+    if mismatches:
+        print(json.dumps({
+            'error': _mismatch_error(details),
+            'mismatches': mismatches,
+        }), file=sys.stderr)
+        sys.exit(1)
 
-    entries = [_format_bib_entry(new_map[sid], by_sid[sid],
-                                 prior_by_sid.get(sid))
+    # the run's lead records, never the report's prose, decide the label
+    corroborated = corroborated_source_ids(read_leads(run_dir)[0], run_dir)
+    records = read_thread_records(run_dir)
+    entries = [_format_bib_entry(new_map[sid], completed_row(by_sid[sid], records),
+                                 prior_by_sid.get(sid),
+                                 corroborated=sid in corroborated)
                for sid in new_map]
     if section is None:
         new_text = body_new.rstrip('\n') + '\n\n' + heading_line + '\n\n' + '\n'.join(entries) + '\n'
@@ -1266,6 +1578,21 @@ def main() -> None:
     p_reg.add_argument('--json', required=True, help='JSON object with at least raw_url and title')
     p_reg.add_argument('--dir', required=True, help='Run directory containing sources.jsonl')
 
+    # set-title
+    p_title = sub.add_parser(
+        'set-title', help='Correct the title of a registered source',
+        epilog='Exit codes: 0 title updated; 1 --title is empty or not '
+               'UTF-8, the source_id is not registered, --dir is not a '
+               'usable run directory, or sources.jsonl is malformed, '
+               'unreadable or not writable — each reported as one '
+               '{"error": ...} JSON line '
+               'on stderr with nothing written; 2 command-line usage errors '
+               '(argparse convention).')
+    p_title.add_argument('--source-id', required=True,
+                         help='The id register-source printed')
+    p_title.add_argument('--title', required=True, help='The correct title')
+    p_title.add_argument('--dir', required=True, help='Run directory containing sources.jsonl')
+
     # assign-display-numbers
     p_num = sub.add_parser(
         'assign-display-numbers', help='Map stable source IDs to display numbers',
@@ -1315,9 +1642,15 @@ def main() -> None:
                                    'sources, the report\'s bibliography '
                                    'heading is misnamed (rename it as the '
                                    'error line says) or it has two source '
-                                   'lists (keep one), or the report\'s '
-                                   'markers do not match claims.jsonl (re-run '
-                                   'extract and link) — each reported as one '
+                                   'lists (keep one), the report\'s markers '
+                                   'do not match claims.jsonl (re-run '
+                                   'extract and link), or the report\'s '
+                                   'bibliography names, at a number, a '
+                                   'different source than the saved map gives '
+                                   'that number (the error names each such '
+                                   'number, the source the report lists, the '
+                                   'source the records give and the repair) '
+                                   '— each reported as one '
                                    '{"error": ...} JSON line on stderr with '
                                    'nothing written; 2 command-line usage '
                                    'errors (argparse convention).')
@@ -1331,6 +1664,7 @@ def main() -> None:
         'init-run': cmd_init_run,
         'set-contested-facets': cmd_set_contested_facets,
         'register-source': cmd_register_source,
+        'set-title': cmd_set_title,
         'assign-display-numbers': cmd_assign_display_numbers,
         'export-bibliography': cmd_export_bibliography,
         'renumber-report': cmd_renumber_report,

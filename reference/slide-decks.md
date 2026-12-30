@@ -437,6 +437,7 @@ The bibliography slide: numbered entries matching the [N] citations used on earl
 | `sources[].publisher` | no | 60 |
 | `sources[].url` | no | 300 |
 | `more_sources` | no | integer ≥ 0 — shown as "+N more in the full report" |
+| `more_forum` | no | citation numbers of forum sources among those not listed — named on that line. Exporting a research deck lists forum sources on the slide first and fills this only when they cannot all fit |
 | `eyebrow` | no | 120 |
 
 ```json

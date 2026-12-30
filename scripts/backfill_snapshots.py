@@ -61,6 +61,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+from forum_sources import is_never_fetched  # noqa: E402
 from jsonl_helpers import (StoreLineError, is_source_id,  # noqa: E402
                            read_jsonl_objects)
 from verify_citations_v2 import (_reason, fetch, page_text,  # noqa: E402
@@ -97,6 +98,8 @@ files and appending ledger rows (the ledger is append-only).
 Unreachable and non-http sources record no snapshot and are named; so
 is a source whose source_id is not a 16-hex id (the schema's shape):
 no snapshot file can be named for it, so it is never fetched.
+Forum sources and reddit.com addresses are never requested, --refresh
+included: a forum snapshot comes from forum_ingest.py.
 Plain output carries no hex ids; --json keeps them.
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -210,6 +213,7 @@ Plain output carries no hex ids; --json keeps them.
     non_http = 0
     unreachable = 0
     uncited = 0
+    never_fetched = 0
     # Every fetch of a source that still needs a snapshot is one
     # attempt; the ones that failed with a network error feed the
     # shared no-network rule.
@@ -233,6 +237,13 @@ Plain output carries no hex ids; --json keeps them.
             results.append({'source_id': sid, 'url': url,
                             'status': 'uncited (not fetched)'})
             emit_note(f'NOTE: {label(src)} uncited — not fetched')
+            continue
+        if is_never_fetched(src):
+            never_fetched += 1
+            results.append({'source_id': sid, 'url': url,
+                            'status': 'skipped (never fetched)'})
+            emit_note(f'NOTE: {label(src)} forum source — not fetched; its '
+                      'snapshot comes from forum_ingest.py')
             continue
         if not url.startswith('http'):
             non_http += 1
@@ -325,6 +336,8 @@ Plain output carries no hex ids; --json keeps them.
             summary += f' / {skipped_existing} skipped (already snapshotted)'
         if non_http:
             summary += f' / {non_http} skipped (non-http)'
+        if never_fetched:
+            summary += f' / {never_fetched} skipped (forum, never fetched)'
         if unreachable:
             summary += f' / {unreachable} unreachable'
         if display is not None:

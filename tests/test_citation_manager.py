@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Smoke tests for citation_manager.py CLI."""
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -9,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 SCRIPT = os.path.join(os.path.dirname(__file__), '..', 'scripts', 'citation_manager.py')
 
@@ -1858,33 +1861,73 @@ class TestRenumberKeepsAuthoredEntry(unittest.TestCase):
         self.assertIn('[1] Wikipedia (2025). "Bad authors five". '
                       'https://example.com/bad5', self.read_report())
 
-    def test_old_entry_for_another_source_lends_nothing(self):
-        """3.5 review: the old entry is found through the old display
+    def test_old_entry_for_another_source_stops_before_writing(self):
+        """Backlog bug 6: the old entry is found through the old display
         number, so a list out of step with the map (or a reused number)
         puts another source's line there. Its URL names a different
-        source than the row, so none of its author, year, title or
-        publisher is pasted on; the row alone renders."""
+        source than the row, so the report and the records disagree
+        about what [N] means: renumber-report exits 1 with one JSON
+        error naming every such number, both sources and the repair,
+        and writes nothing. The result used to be dropped and the wrong
+        source written with exit 0 (the test then pinned that silence)."""
         a = self.register({'raw_url': 'https://example.com/a',
                            'title': 'A title'})
         b = self.register({'raw_url': 'https://example.com/b',
                            'title': 'B title'})
         run_cm('assign-display-numbers', '--dir', self.tmpdir)
+        report_text = (
+            '# Brief\n\n## Summary\n\n'
+            'The first source [1] and the second source [2].\n'
+            '\n## Sources\n\n'
+            '[1] Author Of B (2020). "B title". Pub B. '
+            'https://example.com/b\n'
+            '[2] Author Of A (2021). "A title". https://example.com/a\n')
         with open(self.report, 'w') as f:
-            f.write(
-                '# Brief\n\n## Summary\n\n'
-                'The first source [1] and the second source [2].\n'
-                '\n## Sources\n\n'
-                '[1] Author Of B (2020). "B title". Pub B. '
-                'https://example.com/b\n'
-                '[2] Author Of A (2021). "A title". https://example.com/a\n')
+            f.write(report_text)
         self.write_claims([b, a])
+        map_path = os.path.join(self.tmpdir, 'display_numbers.json')
+        with open(map_path, 'rb') as f:
+            map_before = f.read()
+
         result = self.renumber()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        text = self.read_report()
-        self.assertIn('[1] (n.d.). "B title". https://example.com/b', text)
-        self.assertIn('[2] (n.d.). "A title". https://example.com/a', text)
-        self.assertNotIn('Author Of', text)
-        self.assertNotIn('Pub B', text)
+
+        # one JSON error line, in the shape of the not_in_report error:
+        # the sentence, then a list key with one record per mismatch
+        assert_json_error_line(
+            result,
+            'disagrees with the saved display-number map',
+            # every mismatched number, with the source the report lists
+            # (and the number the map gives that source) ...
+            '[1] the report lists B title (https://example.com/b), '
+            'which the map numbers [2]',
+            '[2] the report lists A title (https://example.com/a), '
+            'which the map numbers [1]',
+            # ... and the source the records give that number
+            'the map gives [1] to A title (https://example.com/a)',
+            'the map gives [2] to B title (https://example.com/b)',
+            'nothing was written',
+            # and how to repair it
+            'Make the report and the map agree',
+            're-run the chain from step 1',
+            'renumber-report writes the bibliography',
+            'correct display_numbers.json',
+            're-run extract and link',
+        )
+        payload = json.loads(result.stderr.strip())
+        self.assertEqual(set(payload), {'error', 'mismatches'})
+        self.assertEqual([m['number'] for m in payload['mismatches']], [1, 2])
+        self.assertEqual([m['report_source_id'] for m in payload['mismatches']],
+                         [b, a])
+        self.assertEqual([m['record_source_id'] for m in payload['mismatches']],
+                         [a, b])
+        self.assertEqual(payload['mismatches'][0]['report_url'],
+                         'https://example.com/b')
+        self.assertEqual(payload['mismatches'][0]['record_url'],
+                         'https://example.com/a')
+        # nothing written: the report and the map are byte-identical
+        self.assertEqual(self.read_report(), report_text)
+        with open(map_path, 'rb') as f:
+            self.assertEqual(f.read(), map_before)
 
     def test_same_source_spelled_differently_still_keeps(self):
         """The mismatch guard compares canonical locators, so a doi:
@@ -1923,6 +1966,472 @@ class TestRenumberKeepsAuthoredEntry(unittest.TestCase):
         once = self.read_report()
         self.renumber()
         self.assertEqual(self.read_report(), once)
+
+
+FILE_URL = 'file:///run/probe_log.md'
+PROBE_TITLE = 'Probe log: endpoint requests'
+# The shape renumber-report writes for the probe log's row: its author,
+# year and title, the publisher the report's entry lends, the file URL.
+PROBE_ENTRY = (f'[{{n}}] Operator (2026). "{PROBE_TITLE}". Homelab notes. '
+               f'{FILE_URL}')
+
+
+def write_cited_order_claims(tmpdir, id_order):
+    """claims.jsonl with one extraction row per source, in the given
+    cited order -- the shape extract and link leave behind."""
+    rows = []
+    for pos, sid in enumerate(id_order, 1):
+        rows.append(json.dumps({
+            'claim_id': sid, 'section_id': 'summary',
+            'text': f'Claim {pos} of the out-of-step test run.',
+            'claim_type': 'factual', 'cited_source_ids': [sid],
+            'evidence_ids': [], 'support_status': 'unverified',
+            'extraction_id': '2026-01-01T00:00:00',
+            'doc_position': pos,
+        }))
+    with open(os.path.join(tmpdir, 'claims.jsonl'), 'w') as f:
+        f.write('\n'.join(rows) + '\n')
+
+
+class TestRenumberRefusesOutOfStepBibliography(unittest.TestCase):
+    """Backlog bug 6: a report whose bibliography disagrees with the
+    saved display-number map stops renumber-report before anything is
+    written. On ec3ab97 the disagreement was seen (the old entry's URL
+    named another source than the row) and dropped: the bibliography was
+    rebuilt from the records and the chain exited 0 with a sentence
+    citing a source its author never chose. A file:// locator was not
+    even read as the entry's URL, so it escaped the check and landed in
+    another source's publisher field.
+
+    Here: the two shapes that reproduce it, and the proof that a
+    bibliography renumber-report wrote itself never trips the stop --
+    on a re-run, after a newly registered source is cited, after
+    citations are reordered, and for a file:// source -- while the same
+    runs refuse once the comparison is forced to answer "differs" (the
+    check is armed on every one of those paths)."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__),
+                                        '..', 'scripts'))
+        import citation_manager
+        cls.cm = citation_manager
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.report = os.path.join(self.tmpdir, 'report.md')
+        self.map_path = os.path.join(self.tmpdir, 'display_numbers.json')
+        run_cm('init-run', '--out-dir', self.tmpdir, '--query', 'out of step')
+
+    def register(self, payload):
+        return run_cm('register-source', '--json', json.dumps(payload),
+                      '--dir', self.tmpdir)['source_id']
+
+    def assign(self):
+        run_cm('assign-display-numbers', '--dir', self.tmpdir)
+
+    def renumber(self):
+        return run_cm_raw('renumber-report', '--dir', self.tmpdir)
+
+    @staticmethod
+    def read(path):
+        with open(path) as f:
+            return f.read()
+
+    @staticmethod
+    def write(path, text):
+        with open(path, 'w') as f:
+            f.write(text)
+
+    def run_inprocess(self, differs=None):
+        """renumber-report through citation_manager.main() in-process; with
+        ``differs`` given, _prior_describes_row is that function for the
+        run. Returns (code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        old_argv, sys.argv = sys.argv, [
+            'citation_manager', 'renumber-report', '--dir', self.tmpdir]
+        patcher = (unittest.mock.patch.object(self.cm, '_prior_describes_row',
+                                              differs)
+                   if differs is not None else contextlib.nullcontext())
+        try:
+            with patcher, contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                try:
+                    self.cm.main()
+                    code = 0
+                except SystemExit as e:
+                    code = e.code
+        finally:
+            sys.argv = old_argv
+        return code, out.getvalue(), err.getvalue()
+
+    def http_source(self, name, year):
+        return {'raw_url': f'https://example.com/{name.lower()}',
+                'title': f'{name} title', 'year': year,
+                'authors': [f'{name} Author']}
+
+    def test_number_guessed_for_a_late_file_source_stops_naming_both_sources(self):
+        """A run artifact registered late as a file:// source, cited under
+        a number the map gives an uncited source in between. The entry's
+        file:// locator is read as its URL, so the disagreement is seen:
+        exit 1, [4] named with the probe log the report lists (which the
+        map numbers [5]) and the source the records give, nothing
+        written."""
+        alpha = self.register(self.http_source('Alpha', '2024'))
+        beta = self.register(self.http_source('Beta', '2023'))
+        gamma = self.register(self.http_source('Gamma', '2022'))
+        delta = self.register({
+            'raw_url': 'https://example.com/delta',
+            'title': 'Marginal notes in ticket trials', 'year': '2021',
+            'authors': ['Delta Press']})
+        self.assign()
+        probe = self.register({'raw_url': FILE_URL, 'title': PROBE_TITLE,
+                               'year': '2026', 'authors': ['Operator'],
+                               'publisher': 'Homelab notes'})
+        self.assign()   # keeps 1-4, numbers the probe log [5]
+        report_text = (
+            '# Brief\n\n## Summary\n\n'
+            'Alpha carries the first point [1], beta the second [2] and '
+            'gamma the third [3]. Every endpoint answered 500, as logged '
+            'in `probe_log.md` [4].\n'
+            '\n## Sources\n\n'
+            '[1] Alpha Author (2024). "Alpha title". https://example.com/alpha\n'
+            '[2] Beta Author (2023). "Beta title". https://example.com/beta\n'
+            '[3] Gamma Author (2022). "Gamma title". https://example.com/gamma\n'
+            + PROBE_ENTRY.format(n=4) + '\n')
+        self.write(self.report, report_text)
+        # the markers read through the map: [4] is delta's number
+        write_cited_order_claims(self.tmpdir, [alpha, beta, gamma, delta])
+        map_before = self.read(self.map_path)
+
+        result = self.renumber()
+
+        assert_json_error_line(
+            result,
+            '[4] the report lists ' + PROBE_TITLE + ' (' + FILE_URL + '), '
+            'which the map numbers [5]',
+            'the map gives [4] to Marginal notes in ticket trials '
+            '(https://example.com/delta)',
+            'nothing was written',
+            'Make the report and the map agree',
+            're-run the chain from step 1',
+        )
+        payload = json.loads(result.stderr.strip())
+        self.assertEqual(len(payload['mismatches']), 1)
+        self.assertEqual(payload['mismatches'][0], {
+            'number': 4,
+            'report_url': FILE_URL,
+            'report_source_id': probe,
+            'record_source_id': delta,
+            'record_title': 'Marginal notes in ticket trials',
+            'record_url': 'https://example.com/delta',
+        })
+        self.assertEqual(self.read(self.report), report_text)
+        self.assertEqual(self.read(self.map_path), map_before)
+        # the command's own help names the refusal (its epilog is
+        # line-wrapped, so compare with the whitespace collapsed)
+        help_text = ' '.join(run_cm_raw('renumber-report', '--help').stdout.split())
+        self.assertIn('a different source than the saved map gives that '
+                      'number', help_text)
+
+    def test_entry_naming_an_unregistered_source_says_so(self):
+        """The report's entry lists a source nothing registered: the error
+        says that instead of inventing a number for it, and still names
+        the source the records give that number."""
+        a = self.register({'raw_url': 'https://example.com/a',
+                           'title': 'A title'})
+        b = self.register({'raw_url': 'https://example.com/b',
+                           'title': 'B title'})
+        self.assign()
+        self.write(self.report, (
+            '# Brief\n\n## Summary\n\n'
+            'The first source [1] and something else [2].\n'
+            '\n## Sources\n\n'
+            '[1] A Author (2020). "A title". https://example.com/a\n'
+            '[2] Someone (2021). "Not registered here". '
+            'https://example.com/elsewhere\n'))
+        write_cited_order_claims(self.tmpdir, [a, b])
+        result = self.renumber()
+        assert_json_error_line(
+            result,
+            '[2] the report lists no registered source '
+            '(https://example.com/elsewhere), and the map gives [2] to '
+            'B title (https://example.com/b)',
+        )
+        payload = json.loads(result.stderr.strip())
+        self.assertEqual([m['number'] for m in payload['mismatches']], [2])
+        self.assertIsNone(payload['mismatches'][0]['report_source_id'])
+        self.assertEqual(payload['mismatches'][0]['record_source_id'], b)
+
+    def test_sentence_punctuation_on_the_entry_url_decides_nothing(self):
+        """A hand-written entry that ends like prose ('... https://x/a.')
+        still names its own source, and still names another source when
+        it does: the comparison reads the URL without its sentence
+        punctuation, so the punctuation alone never stops the run."""
+        a = self.register(self.http_source('A', '2024'))
+        b = self.register(self.http_source('B', '2023'))
+        c = self.register(self.http_source('C', '2022'))
+        self.assign()
+        head = ('# Brief\n\n## Summary\n\n'
+                'A carries the first point [1], B the second [2] and C '
+                'the third [3].\n\n## Sources\n\n')
+        own = ('[1] A Author (2024). "A title". https://example.com/a.\n'
+               '[2] B Author (2023). "B title". https://example.com/b;\n')
+        # [3] names A's source, with the same prose punctuation
+        self.write(self.report, head + own
+                   + '[3] A Author (2024). "A title". https://example.com/a.\n')
+        write_cited_order_claims(self.tmpdir, [a, b, c])
+        result = self.renumber()
+        assert_json_error_line(
+            result,
+            # only [3] disagrees, and the source it lists is recognised
+            '[3] the report lists A title (https://example.com/a), '
+            'which the map numbers [1]',
+            'the map gives [3] to C title (https://example.com/c)',
+            'its keys are the sources\' ids in sources.jsonl',
+        )
+        payload = json.loads(result.stderr.strip())
+        self.assertEqual([m['number'] for m in payload['mismatches']], [3])
+        self.assertEqual(payload['mismatches'][0]['report_source_id'], a)
+
+        # with [3] naming its own source the same way, nothing is wrong
+        self.write(self.report, head + own
+                   + '[3] C Author (2022). "C title". https://example.com/c.\n')
+        result = self.renumber()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.read(self.report)
+        self.assertIn('[1] A Author (2024). "A title". '
+                      'https://example.com/a', text)
+        self.assertIn('[3] C Author (2022). "C title". '
+                      'https://example.com/c', text)
+
+    SAME_SOURCE_SPELLINGS = (
+        # (registered raw_url, the URL the report's entry carries)
+        ('https://example.com/p', 'http://www.example.com/p/'),
+        ('https://example.com/p?id=2&b=1', 'https://example.com/p?b=1&id=2'
+                                           '&utm_source=x'),
+        ('https://example.com/p', 'https://EXAMPLE.com:443/p#top'),
+        ('https://example.com/caf%C3%A9', 'https://example.com/café'),
+        ('https://example.com/café', 'https://example.com/caf%c3%a9'),
+        ('https://example.com/~u', 'https://example.com/%7Eu'),
+        ('https://doi.org/10.1000/ABC.1', 'doi:10.1000/abc.1'),
+        ('doi:10.1000/abc', 'https://dx.doi.org/10.1000/ABC'),
+        ('10.1000/abc', 'doi:10.1000/abc'),
+        ('https://arxiv.org/abs/2305.14251', 'https://arxiv.org/pdf/2305.14251'),
+        ('https://arxiv.org/abs/2305.14251',
+         'https://arxiv.org/pdf/2305.14251v2.pdf'),
+        ('https://arxiv.org/abs/2305.14251v1',
+         'https://arxiv.org/abs/2305.14251v3'),
+        ('arxiv:2305.14251', 'https://export.arxiv.org/abs/2305.14251v2'),
+        ('https://arxiv.org/abs/hep-th/9901001',
+         'https://arxiv.org/pdf/hep-th/9901001'),
+    )
+    DIFFERENT_SOURCES = (
+        ('https://example.com/p', 'https://example.com/q'),
+        ('https://example.com/p', 'https://example.com/P'),
+        ('https://example.com/p?id=1', 'https://example.com/p?id=2'),
+        ('https://doi.org/10.1000/abc', 'doi:10.1000/abd'),
+        ('https://arxiv.org/abs/2305.14251', 'https://arxiv.org/pdf/2305.14252'),
+        ('https://arxiv.org/abs/2305.14251', 'https://example.com/pdf/2305.14251'),
+        ('file:///run/x.md', 'file:///run/y.md'),
+        ('file:///run/x.md', 'https://example.com/run/x.md'),
+    )
+
+    def test_one_source_in_another_spelling_never_stops_the_run(self):
+        """The stop is for a report that names another source, not one
+        that spells the same source differently: http and https, www, a
+        trailing slash, tracking parameters, a fragment, the default
+        port, percent-encoding in any hex case, DOI letter case and the
+        doi:/doi.org forms, and arXiv abstract, PDF and versioned
+        addresses all name one source, and a different path, query
+        value, DOI, arXiv number or file does not."""
+        for raw, written in self.SAME_SOURCE_SPELLINGS:
+            row = {'raw_url': raw,
+                   'canonical_locator': self.cm.canonicalize_locator(raw)}
+            prior = self.cm._parse_prior_entry(
+                f'Author (2020). "Title". {written}')
+            with self.subTest(registered=raw, entry=written):
+                self.assertEqual(prior['url'], written)
+                self.assertTrue(self.cm._prior_describes_row(prior, row))
+        for raw, written in self.DIFFERENT_SOURCES:
+            row = {'raw_url': raw,
+                   'canonical_locator': self.cm.canonicalize_locator(raw)}
+            prior = self.cm._parse_prior_entry(
+                f'Author (2020). "Title". {written}')
+            with self.subTest(registered=raw, entry=written):
+                self.assertFalse(self.cm._prior_describes_row(prior, row))
+
+    def test_spellings_through_the_command_pass_and_a_swap_in_them_stops(self):
+        """The same, end to end: two sources whose entries are spelled
+        another way (a DOI in the other case and form, an arXiv PDF
+        address) pass; the same entries swapped between the two numbers
+        stop naming the source each entry lists."""
+        doi = self.register({'raw_url': 'https://doi.org/10.1000/ABC',
+                             'title': 'Doi title', 'year': '2022',
+                             'authors': ['Doe Author']})
+        arx = self.register({'raw_url': 'https://arxiv.org/abs/2305.14251',
+                             'title': 'Arx title', 'year': '2023',
+                             'authors': ['Arx Author']})
+        self.assign()
+        head = ('# Brief\n\n## Summary\n\n'
+                'The paper carries the first point [1] and the preprint the '
+                'second [2].\n\n## Sources\n\n')
+        entry_doi = 'Doe Author (2022). "Doi title". doi:10.1000/abc\n'
+        entry_arx = ('Arx Author (2023). "Arx title". '
+                     'https://arxiv.org/pdf/2305.14251v2\n')
+        write_cited_order_claims(self.tmpdir, [doi, arx])
+        self.write(self.report, head + '[1] ' + entry_doi
+                   + '[2] ' + entry_arx)
+        result = self.renumber()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('[1] Doe Author (2022). "Doi title". '
+                      'https://doi.org/10.1000/ABC', self.read(self.report))
+        self.assertIn('https://arxiv.org/abs/2305.14251',
+                      self.read(self.report))
+
+        self.write(self.report, head + '[1] ' + entry_arx
+                   + '[2] ' + entry_doi)
+        swapped = self.read(self.report)
+        result = self.renumber()
+        assert_json_error_line(
+            result,
+            '[1] the report lists Arx title (https://arxiv.org/abs/2305.14251)'
+            ', which the map numbers [2]',
+            '[2] the report lists Doi title (https://doi.org/10.1000/ABC)'
+            ', which the map numbers [1]',
+        )
+        self.assertEqual(self.read(self.report), swapped)
+
+    def test_file_url_entry_round_trips_through_renumber(self):
+        """A file:// locator is the entry's URL: the entry renumber-report
+        writes back is byte for byte the one it read. Before the fix the
+        URL stayed in the publisher segment and came out twice, growing
+        on every run."""
+        probe = self.register({'raw_url': FILE_URL, 'title': PROBE_TITLE,
+                               'year': '2026', 'authors': ['Operator']})
+        self.assign()
+        entry = PROBE_ENTRY.format(n=1)
+        report_text = ('# Brief\n\n## Summary\n\n'
+                       'Every endpoint answered 500 [1].\n'
+                       '\n## Sources\n\n' + entry + '\n')
+        self.write(self.report, report_text)
+        write_cited_order_claims(self.tmpdir, [probe])
+
+        result = self.renumber()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read(self.report), report_text)
+
+    def test_bibliography_renumber_wrote_never_trips_the_stop(self):
+        """The guard: every bibliography below is renumber-report's own.
+        A plain re-run, a newly registered source cited at its next free
+        number, reordered citations and a file:// source all pass with
+        the comparison as shipped; with it forced to answer "differs"
+        the same report refuses, naming every cited number -- so the
+        pass is the comparison's verdict, not a path that skips it."""
+        a = self.register(self.http_source('A', '2024'))
+        b = self.register(self.http_source('B', '2023'))
+        c = self.register(self.http_source('C', '2022'))
+        self.assign()
+        self.write(self.report, (
+            '# Brief\n\n## Summary\n\n'
+            'C carries the opening point [3]. A carries the second [1]. '
+            'B carries the third [2].\n'
+            '\n## Sources\n\n'
+            '[1] A Author (2024). "A title". https://example.com/a\n'
+            '[2] B Author (2023). "B title". https://example.com/b\n'
+            '[3] C Author (2022). "C title". https://example.com/c\n'))
+        write_cited_order_claims(self.tmpdir, [c, a, b])
+        result = self.renumber()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        made = self.read(self.report)
+        self.assertIn('[1] C Author (2022). "C title". https://example.com/c',
+                      made)
+
+        # (a) a plain re-run
+        result = self.renumber()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('disagrees', result.stderr)
+        self.assertEqual(self.read(self.report), made)
+
+        # (b) sentences moved so A is cited first: markers stay in the
+        # saved numbering (A is [2] there), claims follow the new order
+        moved = made.replace(
+            'C carries the opening point [1]. A carries the second [2]. '
+            'B carries the third [3].',
+            'A carries the opening point [2]. B carries the second [3]. '
+            'C carries the third [1].')
+        self.assertNotEqual(moved, made)
+        self.write(self.report, moved)
+        write_cited_order_claims(self.tmpdir, [a, b, c])
+        result = self.renumber()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('disagrees', result.stderr)
+        reordered = self.read(self.report)
+        self.assertIn('A carries the opening point [1]. B carries the '
+                      'second [2]. C carries the third [3].', reordered)
+        self.assertIn('[1] A Author (2024). "A title". '
+                      'https://example.com/a', reordered)
+        self.assertIn('[3] C Author (2022). "C title". '
+                      'https://example.com/c', reordered)
+
+        # (c) a source registered after the renumber: the map gives it
+        # the next free number, the author cites it there
+        d = self.register(self.http_source('D', '2021'))
+        self.assign()
+        self.assertEqual(json.loads(self.read(self.map_path))[d], 4)
+        grown = reordered.replace(
+            'C carries the third [3].',
+            'C carries the third [3]. D carries the last point [4].')
+        grown = grown.rstrip('\n') + (
+            '\n[4] D Author (2021). "D title". https://example.com/d\n')
+        self.write(self.report, grown)
+        write_cited_order_claims(self.tmpdir, [a, b, c, d])
+        result = self.renumber()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('disagrees', result.stderr)
+        with_d = self.read(self.report)
+        self.assertIn('D carries the last point [4].', with_d)
+        self.assertIn('[4] D Author (2021). "D title". '
+                      'https://example.com/d', with_d)
+
+        # (d) a file:// source registered after that, cited at its
+        # number with a hand-written entry in the export form
+        probe = self.register({'raw_url': FILE_URL, 'title': PROBE_TITLE,
+                               'year': '2026', 'authors': ['Operator']})
+        self.assign()
+        self.assertEqual(json.loads(self.read(self.map_path))[probe], 5)
+        final = with_d.replace(
+            'D carries the last point [4].',
+            'D carries the last point [4]. Every endpoint answered 500, '
+            'as logged in `probe_log.md` [5].')
+        final = final.rstrip('\n') + '\n' + PROBE_ENTRY.format(n=5) + '\n'
+        self.write(self.report, final)
+        write_cited_order_claims(self.tmpdir, [a, b, c, d, probe])
+        result = self.renumber()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('disagrees', result.stderr)
+        last = self.read(self.report)
+        self.assertIn(PROBE_ENTRY.format(n=5), last)
+        # the file URL is the entry's URL: once, at the end
+        self.assertEqual(last.count(FILE_URL), 1)
+        self.assertIn('"{}". Homelab notes. {}'.format(PROBE_TITLE, FILE_URL),
+                      last)
+
+        # armed: the same tool-made bibliography, the comparison forced
+        # to answer "differs" -- the refusal comes, for every number
+        code, _out, err = self.run_inprocess(
+            differs=lambda prior, src: False)
+        self.assertEqual(code, 1, err)
+        payload = json.loads(err.strip())
+        self.assertEqual(set(payload), {'error', 'mismatches'})
+        self.assertIn('disagrees with the saved display-number map',
+                      payload['error'])
+        self.assertEqual([m['number'] for m in payload['mismatches']],
+                         [1, 2, 3, 4, 5])
+        # and the refusal wrote nothing
+        self.assertEqual(self.read(self.report), last)
 
 
 class TestFormatBibEntryGuards(unittest.TestCase):
@@ -2049,6 +2558,42 @@ class TestFormatBibEntryGuards(unittest.TestCase):
         p = self.parse('Smith (2024) "No period" https://e.com/c')
         self.assertEqual((p['title'], p['url']),
                          ('No period', 'https://e.com/c'))
+
+    def test_parse_prior_entry_reads_any_scheme_url(self):
+        """Backlog bug 6: a last token with any scheme followed by '://'
+        is the entry's URL. A file:// path used to stay in the publisher
+        segment (and left the entry with no URL, which the mismatch
+        guard trusts)."""
+        from citation_manager import _prior_describes_row
+        p = self.parse('Operator (2026). "Probe log". Homelab notes. '
+                       'file:///run/probe_log.md')
+        self.assertEqual((p['title'], p['publisher'], p['url']),
+                         ('Probe log', 'Homelab notes',
+                          'file:///run/probe_log.md'))
+        p = self.parse('Archive (2020). "Dump". ftp://example.org/dump.tar')
+        self.assertEqual((p['publisher'], p['url']),
+                         ('', 'ftp://example.org/dump.tar'))
+        p = self.parse('Mesa, A. (2021). "Field". Bucket. s3://bucket/key')
+        self.assertEqual((p['publisher'], p['url']),
+                         ('Bucket', 's3://bucket/key'))
+        # the bare doi:/arxiv: forms still parse
+        p = self.parse('Doi Author (2020). "D". doi:10.1000/xyz')
+        self.assertEqual(p['url'], 'doi:10.1000/xyz')
+        # ... so the comparison sees a file:// entry: it describes its
+        # own row and names another source against any other row
+        file_entry = self.parse('Operator (2026). "Probe log". Homelab '
+                                'notes. file:///run/probe_log.md')
+        probe_row = {'title': 'Probe log',
+                     'raw_url': 'file:///run/probe_log.md',
+                     'canonical_locator': 'file:///run/probe_log.md'}
+        other_row = {'title': 'Other source',
+                     'raw_url': 'https://example.com/other',
+                     'canonical_locator': 'https://example.com/other'}
+        self.assertTrue(_prior_describes_row(file_entry, probe_row))
+        self.assertFalse(_prior_describes_row(file_entry, other_row))
+        # an entry with no locator at all is still trusted
+        self.assertTrue(_prior_describes_row(self.parse('Anon (2020). "T"'),
+                                             other_row))
 
 
 class TestCanonicalization(unittest.TestCase):

@@ -96,9 +96,19 @@ _HEADING_ELS_RE = re.compile(
     r'<p class="rf-eyebrow">(.*?)</p>', re.S)
 _CITE_HTML_RE = re.compile(r"\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]")
 _PLACEHOLDER_RE = re.compile(r"\{\{[A-Z][A-Z_]*\}\}")
+# Emoji and symbol blocks, listed one by one: a single range from U+24B6
+# to U+1F251 would take in Japanese, Chinese and Korean text, and the
+# box drawing of a directory tree (U+2500-U+259F), which is left out.
+# U+FE0F is the selector that shows any other character as an emoji.
 _EMOJI_RE = re.compile(
-    "[\U0001F600-\U0001F64F\U0001F300-\U0001F5FF\U0001F680-\U0001F6FF"
-    "\U0001F1E0-\U0001F1FF\U00002702-\U000027B0\U000024C2-\U0001F251]+"
+    "["
+    "\U0001F300-\U0001F5FF\U0001F600-\U0001F64F\U0001F680-\U0001F6FF"
+    "\U0001F1E0-\U0001F1FF\u2600-\u27BF\uFE0F"
+    "\u24B6-\u24FF\u25A0-\u25FF\u2900-\u2BFF\u3030\u303D\u3297\u3299"
+    "\U0001F004\U0001F0CF\U0001F170\U0001F171\U0001F17E\U0001F17F"
+    "\U0001F18E\U0001F191-\U0001F19A\U0001F201\U0001F202\U0001F21A"
+    "\U0001F22F\U0001F232-\U0001F23A\U0001F250\U0001F251"
+    "]+"
 )
 _SEP_CELL_RE = re.compile(r":?-+:?")
 

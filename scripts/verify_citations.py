@@ -18,16 +18,29 @@ before any network call (E3-R2): a near-miss heading such as
 '## References' is reported with the one shared rename message, and a
 report with no bibliography at all fails naming '## Sources'.
 
+An entry whose only locator is not http(s) — a local file's 'file://'
+path, for example — is not checked: nothing is fetched for it, it is
+reported as not checked beside the verified and suspicious counts, and
+it is never suspicious or unverified for that reason. It is left out of
+the "at least half verified" share and --strict does not fail on it, so
+such an entry cannot fail the run (the second checker,
+verify_citations_v2.py, skips the same sources as non-http). The offline
+title and year rules still read it, so a placeholder title or a future
+year on a file:// entry is suspicious as on any other. An entry with no
+locator at all is suspicious, as before.
+
 Usage:
     python3 verify_citations.py --report [path]
     python3 verify_citations.py --report [path] --strict
 
 Exit codes:
-    0  no suspicious citations and at least half the entries verified
-       (with --strict: every entry verified by DOI or URL)
-    1  any suspicious citation, fewer than half verified, no bibliography
-       section or no parseable entries, unreadable report, or (with
-       --strict) any entry that verified by neither DOI nor URL
+    0  no suspicious citations and at least half the checkable entries
+       verified (entries with a DOI or an http(s) URL; with --strict:
+       every checkable entry verified by DOI or URL)
+    1  any suspicious citation, fewer than half the checkable entries
+       verified, no bibliography section or no parseable entries,
+       unreadable report, or (with --strict) any checkable entry that
+       verified by neither DOI nor URL
     4  no network: citations could not be checked — every URL and DOI
        attempt failed with a network error and no entry is suspicious
        (deliver the report marked "citations not checked";
@@ -65,7 +78,23 @@ from bibliography import (
     rename_message,
     split_bibliography,
 )
-from network_errors import NO_NETWORK_EXIT, NO_NETWORK_NOTE, is_network_error, no_network
+from forum_sources import is_reddit_url
+from network_errors import (NO_NETWORK_EXIT, NO_NETWORK_NOTE, REDDIT_REDIRECT,
+                            RedditRedirect, is_network_error, no_network,
+                            refuse_reddit_redirects)
+
+# A locator with a scheme: 'https://…', 'file:///…', 'ftp://…'. An entry
+# whose only locator is not http(s) is not checked: nothing is fetched
+# for it and it is never suspicious for that (verify_entry).
+_LOCATOR_RE = re.compile(r'[A-Za-z][A-Za-z0-9+.\-]*://[^\s\)]+')
+NOT_CHECKED = 'not_checked'
+SNAPSHOT_VERIFIED = 'snapshot_verified'
+
+
+def _is_http(locator) -> bool:
+    """True for an http(s) locator, in any letter case."""
+    return bool(locator) and re.match(r'https?://', locator, re.I) is not None
+
 
 class CitationVerifier:
     """Verify citations in research report"""
@@ -120,6 +149,11 @@ class CitationVerifier:
         any network call: a near-miss heading such as '## References'
         is reported with the one shared rename message (E3-R1/E3-R2),
         and a report with no bibliography at all fails naming '## Sources'.
+
+        Each entry carries 'url' (an http(s) URL) and 'locator' (a
+        non-http scheme:// locator such as a local file:// path, set
+        only when the entry has no http(s) URL). 'locator' is never
+        fetched: verify_entry reports it as not checked.
         """
         before, section = split_bibliography(self.content)
 
@@ -141,6 +175,10 @@ class CitationVerifier:
             title_match = re.search(r'"([^"]+)"', rest)
             doi_match = re.search(r'doi\.org/(10\.\S+)', rest)
             url_match = re.search(r'https?://[^\s\)]+', rest)
+            locator_match = _LOCATOR_RE.search(rest)
+            locator = locator_match.group(0) if locator_match else None
+            if url_match or _is_http(locator):
+                locator = None
 
             entries.append({
                 'num': num,
@@ -148,7 +186,8 @@ class CitationVerifier:
                 'year': year_match.group(1) if year_match else None,
                 'title': title_match.group(1) if title_match else None,
                 'doi': doi_match.group(1) if doi_match else None,
-                'url': url_match.group(0) if url_match else None
+                'url': url_match.group(0) if url_match else None,
+                'locator': locator
             })
 
         return entries
@@ -167,6 +206,7 @@ class CitationVerifier:
             url = f"https://doi.org/{quote(doi)}"
             req = request.Request(url)
             req.add_header('Accept', 'application/vnd.citationstyles.csl+json')
+            refuse_reddit_redirects()
 
             with request.urlopen(req, timeout=10) as response:
                 data = json.loads(response.read().decode('utf-8'))
@@ -180,6 +220,8 @@ class CitationVerifier:
                     ],
                     'venue': data.get('container-title', '')
                 }
+        except RedditRedirect:
+            return False, {'error': REDDIT_REDIRECT}
         except error.HTTPError as e:
             if e.code == 404:
                 return False, {'error': 'DOI not found (404)'}
@@ -202,12 +244,15 @@ class CitationVerifier:
             # HEAD request to check accessibility without downloading
             req = request.Request(url, method='HEAD')
             req.add_header('User-Agent', 'Mozilla/5.0 (Research Citation Verifier)')
+            refuse_reddit_redirects()
 
             with request.urlopen(req, timeout=10) as response:
                 if response.status == 200:
                     return True, "URL accessible"
                 else:
                     return False, f"HTTP {response.status}"
+        except RedditRedirect:
+            return False, REDDIT_REDIRECT
         except error.HTTPError as e:
             return False, f"HTTP {e.code}"
         except error.URLError as e:
@@ -248,8 +293,12 @@ class CitationVerifier:
         if entry.get('year'):
             year = int(entry['year'])
             current_year = datetime.now().year
-            # Very recent without DOI or URL is suspicious
-            if year >= current_year - 1 and not entry.get('doi') and not entry.get('url'):
+            # Very recent without DOI or URL is suspicious. A non-http
+            # locator (a local file:// path) is a locator: the entry is
+            # not checked (verify_entry), not a recent year with nothing
+            # behind it.
+            if (year >= current_year - 1 and not entry.get('doi')
+                    and not entry.get('url') and not entry.get('locator')):
                 issues.append(f"Recent year ({year}) with no verification method")
             # Future year is definitely wrong
             if year > current_year:
@@ -286,7 +335,17 @@ class CitationVerifier:
         return overlap / total if total > 0 else 0.0
 
     def verify_entry(self, entry: Dict) -> Dict:
-        """Verify a single bibliography entry (Enhanced 2025 with CiteGuard)"""
+        """Verify a single bibliography entry (Enhanced 2025 with CiteGuard).
+
+        An entry whose only locator is not http(s) (``entry['locator']``,
+        a local file:// path) is not checked: nothing is fetched for it,
+        it is never called suspicious for lacking a DOI or an http(s)
+        URL, and its status is ``not_checked`` unless an offline title
+        or year rule flagged it (those rules read it like any entry).
+
+        A reddit.com entry is never requested: it is counted as verified
+        by its snapshot, which verify_citations_v2.py checks, and the
+        title rules do not read a thread's title."""
         result = {
             'num': entry['num'],
             'status': 'unknown',
@@ -294,6 +353,11 @@ class CitationVerifier:
             'metadata': {},
             'verification_methods': []
         }
+
+        if is_reddit_url(entry['url']):
+            result['status'] = SNAPSHOT_VERIFIED
+            print(f"  [{entry['num']}] reddit.com is not requested — verified by snapshot")
+            return result
 
         # STEP 1: Run hallucination detection (CiteGuard 2025)
         hallucination_issues = self.detect_hallucination_patterns(entry)
@@ -346,14 +410,29 @@ class CitationVerifier:
                 if result['status'] in ['unknown', 'no_doi', 'unverified']:
                     result['status'] = 'url_verified'
                 print(f"  [{entry['num']}] URL accessible ✓")
+            elif url_status == REDDIT_REDIRECT:
+                # not followed, so not checked; an offline finding still stands
+                result['issues'].append(f"Not checked: {entry['url']} {url_status}")
+                result['refused_redirect'] = True
+                if result['status'] != 'suspicious':
+                    result['status'] = NOT_CHECKED
             else:
                 result['issues'].append(f"URL check failed: {url_status}")
 
         # STEP 4: Final fallback - no verification method
         if not entry['doi'] and not entry['url']:
-            if 'No DOI provided' not in ' '.join(result['issues']):
-                result['issues'].append("No DOI or URL - cannot verify")
-            result['status'] = 'suspicious'
+            if entry.get('locator'):
+                # A non-http locator (a local file:// path) is nothing
+                # this gate can fetch: not checked, never suspicious for
+                # that. An offline rule's finding above still stands.
+                result['issues'].append(
+                    f"Non-http locator, not checked: {entry['locator']}")
+                if result['status'] != 'suspicious':
+                    result['status'] = NOT_CHECKED
+            else:
+                if 'No DOI provided' not in ' '.join(result['issues']):
+                    result['issues'].append("No DOI or URL - cannot verify")
+                result['status'] = 'suspicious'
 
         return result
 
@@ -393,11 +472,24 @@ class CitationVerifier:
         url_verified = [r for r in results if r['status'] == 'url_verified']
         suspicious = [r for r in results if r['status'] == 'suspicious']
         unverified = [r for r in results if r['status'] in ['unverified', 'no_doi', 'unknown']]
+        # Entries whose only locator is not http(s): checked by nothing
+        # here, so they sit in none of the lists above and outside the
+        # "at least half verified" share, which is over the checkable
+        # entries (a DOI or an http(s) URL).
+        not_checked = [r for r in results if r['status'] == NOT_CHECKED]
+        checkable = len(results) - len(not_checked)
 
         print(f'DOI Verified: {len(verified)}/{len(results)}')
         print(f'URL Verified: {len(url_verified)}/{len(results)}')
         print(f'Suspicious: {len(suspicious)}/{len(results)}')
         print(f'Unverified: {len(unverified)}/{len(results)}')
+        refused = [r for r in not_checked if r.get('refused_redirect')]
+        why_not = ('non-http locator or redirect to Reddit' if refused
+                   else 'non-http locator')
+        print(f'Not checked: {len(not_checked)}/{len(results)} ({why_not})')
+        by_snapshot = [r for r in results if r['status'] == SNAPSHOT_VERIFIED]
+        if by_snapshot:
+            print(f'Snapshot Verified: {len(by_snapshot)}/{len(results)}')
         print()
 
         if suspicious:
@@ -414,10 +506,17 @@ class CitationVerifier:
                 print(f"  [{r['num']}] {r['issues'][0] if r['issues'] else 'Unknown'}")
             print()
 
+        if not_checked:
+            print(f'NOT CHECKED CITATIONS ({why_not} — nothing to fetch):')
+            for r in not_checked:
+                print(f"  [{r['num']}] {r['issues'][0] if r['issues'] else 'Non-http locator'}")
+            print()
+
         # Decision: the default run fails on any suspicious citation or
-        # when fewer than half the entries verified (E1-R4). --strict
-        # additionally fails when any entry verified by neither DOI nor
-        # URL, i.e. it demands every entry verified.
+        # when fewer than half the checkable entries verified (E1-R4).
+        # --strict additionally fails when any checkable entry verified
+        # by neither DOI nor URL, i.e. it demands every checkable entry
+        # verified; a not-checked entry fails neither mode.
         #
         # The no-network result (E2-R1) comes first and instead of the
         # pass/fail decision: nothing was checkable, which is not a
@@ -426,7 +525,7 @@ class CitationVerifier:
         # hallucination patterns, an entry with no DOI and no URL) found
         # a defect that fails with or without a network, so the run keeps
         # its FAIL decision and exit 1 rather than "deliver, do not retry".
-        total_verified = len(verified) + len(url_verified)
+        total_verified = len(verified) + len(url_verified) + len(by_snapshot)
 
         if not suspicious and no_network(self.net_attempts, self.net_failures):
             print(NO_NETWORK_NOTE)
@@ -439,9 +538,12 @@ class CitationVerifier:
             print('FAIL: Suspicious citations detected')
             passed = False
 
-        if total_verified / len(results) < 0.5:
+        # a refused redirect is left in the share as if it had verified, so it
+        # can never be why a report fails
+        share = checkable + len(refused)
+        if share and (total_verified + len(refused)) / share < 0.5:
             print(f'FAIL: Less than 50% of citations verified '
-                  f'({total_verified}/{len(results)})')
+                  f'({total_verified}/{checkable})')
             passed = False
 
         if self.strict_mode and unverified:
@@ -462,12 +564,19 @@ Examples:
   python3 verify_citations.py --report report.md
 
 Exit codes:
-  0  no suspicious citations and at least half the entries verified
-  1  any suspicious citation, fewer than half verified, no bibliography
-     section, or an unreadable report
+  0  no suspicious citations and at least half the checkable entries
+     verified (a DOI or an http(s) URL; --strict: every checkable entry)
+  1  any suspicious citation, fewer than half the checkable entries
+     verified, no bibliography section, or an unreadable report
   2  command-line usage error (argparse convention)
   4  no network: citations could not be checked — deliver the report
      marked "citations not checked" (reference/quality-gates.md step 11)
+
+An entry whose only locator is not http(s) — a local file:// path — is
+not checked: nothing is fetched for it, it is never suspicious or
+unverified for that, it is left out of the half-verified share, and
+--strict does not fail on it. An offline title or year rule still reads
+it, and an entry with no locator at all is suspicious.
 
 Note: Requires internet connection to check DOIs.
 Uses free DOI resolver - no API key needed.

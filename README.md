@@ -71,6 +71,20 @@ changed.
 - **Source access and search craft.** `references/source-access.md` and
   `references/search-techniques.md` cover blocked sources, query iteration,
   and terminology sweeps.
+- **Reddit as a source.** Threads are read from archives, quoted, checked
+  and cited, and a label marks what has no primary source behind it. See
+  [Reddit archive](#reddit-archive-optional).
+- **A stop for wrong citation numbers.** Renumbering stops when the report's
+  source list and the run's records disagree about which source a number
+  means, and names both.
+- **A retry limit that counts stalls.** When a gate fails, the agent fixes
+  the cause and runs the gate chain again. A failed run counts as a retry
+  when it stops at the same step as the failure before it, or an earlier
+  one; stopping at a later step is progress and does not count. After 3
+  counted retries, or 10 failed runs in all, the runner refuses to run until
+  you decide what happens next. A citation check that finds no network
+  counts toward neither limit.
+  [The full rule](reference/quality-gates.md#phase-8-gate-chain).
 
 ## Install
 
@@ -97,6 +111,49 @@ The optional tools below add capabilities; none is required:
 `requirements.txt` is not a pip requirements file and installs nothing. It
 is a comment-only list of these same optional tools and install routes,
 kept for reference — do not run `pip install -r requirements.txt`.
+
+## Reddit archive (optional)
+
+The skill can use Reddit threads as sources. It reads them from archives and
+never requests reddit.com. A thread it cites is saved with the run's outputs,
+and quotes are checked against that saved text. Its entry in the sources list
+gives the title, the subreddit, the post's date, the archive the text came
+from with the retrieval date, and the permalink. It names no user.
+
+A forum finding counts as a lead. For each point taken from a thread, the
+skill looks for a primary source, such as a project's own documentation,
+release notes, a paper or a first-hand measurement:
+
+- A thread whose recorded points all have one is corroborated: no label, a
+  source credibility score of 65 out of 100, and it counts toward the
+  format's minimum number of sources.
+- Any other thread is labelled "Forum source, not fully corroborated" in the
+  sources list, scores 50 and does not count toward that minimum. The label
+  never blocks a report.
+
+The HTML report, the PDF and both decks print the label too. A report that
+used Reddit also lists every subreddit it searched and how many threads it
+cites from each, zeros included.
+
+With no setup, the skill asks the public archives: Arctic Shift, then
+PullPush. PullPush needs a fetcher that gets past bot checks, and is skipped
+when the harness has none.
+
+You can also run an archive store: a search service of your own over the
+Arctic Shift downloads. It is optional and is not part of this repository.
+Tell the skill its base URL and it is searched first:
+
+```bash
+export REDDIT_ARCHIVE_URL=http://<archive-host>:<port>
+```
+
+Set it where your agent harness reads its environment, or write the same
+address into the harness's standing instructions. The skill stores no
+address, keeps it out of the run's files and the report, and
+works normally without one. When no archive answers, the report says in one
+line that Reddit was not searched. The requests a store has to answer, and
+the other details, are in
+[reference/reddit-archives.md](reference/reddit-archives.md).
 
 ## First run
 
@@ -169,7 +226,9 @@ and how to treat contested topics — through the harness's question tool when
 it has one (pickable options, its recommendation marked in each), and
 otherwise sends one numbered menu as the fallback, its recommendations
 marked. Either way it then runs to delivery without further questions
-([reference/intake.md](reference/intake.md)). It also triggers on "slide
+([reference/intake.md](reference/intake.md)). When another agent calls the
+skill and says to take the defaults, it takes the recommended options and
+lists them in its final message. It also triggers on "slide
 deck", "slides", "presentation", "PowerPoint", ".pptx", "make a deck", or
 "turn this into slides" — decks come from a research run, a report it already
 wrote, or your own notes.

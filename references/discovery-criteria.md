@@ -93,6 +93,20 @@ Method binding: curated-list-first (enumerate before any web search); open
 web verifies extracted names only; relics and wrong-category candidates
 named-and-rejected in one line each, never silently omitted.
 
+## Tier D Reddit queries
+
+Reddit is read through the [archive recipe](../reference/reddit-archives.md), which gives the requests, the source order and the budget. It corroborates and supplies leads: failure stories and sentiment, never popularity.
+
+**Which subreddits.** With an archive store, ask it once per run what it holds (`/api/subreddits`, [how](../reference/reddit-archives.md#choosing-subreddits)) and choose from that list, the ones the user's settings or instructions name first. With no store, or one that has no such list, use the user's, else the topic's own communities. The store can also search every subreddit at once, which finds communities you did not know of.
+
+**Which search.**
+- A keyword in one subreddit's posts, for threads about a named project or model.
+- Text within comments, for failure stories: the name with words such as `broke`, `switched` or `regret`.
+- Posts in one subreddit by date, for what changed recently.
+- All comments in one thread, for each thread worth reading.
+
+**What to save.** For a thread you will cite, the post's answer and all its comments, then `forum_ingest.py`. Search answers used only to find threads are not saved.
+
 ## Reporting discipline
 
 - Every number: `value (source, as-of date)`, mirrored in projects.jsonl

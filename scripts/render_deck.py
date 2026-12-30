@@ -41,7 +41,8 @@ if _HERE not in sys.path:
 from build_render_model import build_model  # noqa: E402
 from deck_spec import DeckError, load_deck  # noqa: E402
 from render_lib import deck, cover_slide, default_out_path, load_json_or_exit, slide_head, slide_foot, esc  # noqa: E402
-from slide_plan import CONTENT_SLIDE_CAP, FORMAT_DISPLAY, plan_slides, stat_parts  # noqa: E402
+from slide_plan import (CONTENT_SLIDE_CAP, FORMAT_DISPLAY, more_sources_line,  # noqa: E402
+                        plan_slides, stat_parts)
 from theme import load_theme  # noqa: E402
 
 EMPTY_MAIN_FALLBACK = '<p class="fine">Detailed in the full report.</p>'
@@ -129,10 +130,13 @@ def _sources_body(spec, deck_name, theme):
     rows = []
     for i, src in enumerate(spec["sources"]):
         dd = f" — {esc(src['publisher'])}" if src["publisher"] else ""
+        if src.get("note"):
+            dd += f'<br><span class="fine">{esc(src["note"])}</span>'
         rows.append(f'<div class="fact" data-a style="--d:{min(i, 6)}">'
                     f'<dt>[{src["n"]}] {esc(src["title"])}</dt><dd>{dd}</dd></div>')
     more = spec["more_sources"]
-    more_html = (f'<p class="fine" data-a style="--d:7">+{more} more in the full report</p>'
+    more_html = ('<p class="fine" data-a style="--d:7">'
+                 f'{more_sources_line(more, spec.get("more_forum") or ())}</p>'
                  if more > 0 else "")
     main = (f'<dl class="facts">{"".join(rows)}</dl>{more_html}' if rows
             else '<p class="fine">No sources listed in the render model.</p>')
@@ -358,11 +362,13 @@ def _slide_list_body(slide, deck, deck_name, n, theme):
         return "slide", _facet_body(spec, deck_name, theme)
     if layout == "sources":
         sources = [{"n": s["n"], "title": s["title"],
-                    "publisher": s.get("publisher") or "", "url": s.get("url")}
+                    "publisher": s.get("publisher") or "", "url": s.get("url"),
+                    "note": s.get("note")}
                    for s in slide["sources"]]
         spec = {"kind": "sources", "eyebrow": eyebrow, "title": slide["title"],
                 "section": section, "number": n, "sources": sources,
-                "more_sources": slide.get("more_sources") or 0}
+                "more_sources": slide.get("more_sources") or 0,
+                "more_forum": slide.get("more_forum") or []}
         return _section_cls(spec), _sources_body(spec, deck_name, theme)
     body = {"section": _divider_body, "agenda": _agenda_body,
             "two_column": _two_column_body, "three_values": _three_values_body,

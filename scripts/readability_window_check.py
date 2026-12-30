@@ -67,6 +67,7 @@ from readability_check import (  # noqa: E402  (also installs vendor/ on sys.pat
     measured_segments,
     terminate_segment,
 )
+from forum_sources import without_searched_table  # noqa: E402
 import textstat  # noqa: E402  # hard dependency; vendored copy on sys.path
 
 # Judge-labelled calibration pair this tool was built around: two
@@ -86,7 +87,7 @@ def sentences_of(path: str) -> list[str]:
     """Measured segments of a report: the same segmentation the gate uses
     (bullet-aware, segments over 30 characters, bibliography excluded)."""
     with open(path, encoding="utf-8") as f:
-        body = body_before_bibliography(f.read())
+        body = body_before_bibliography(without_searched_table(f.read()))
     return measured_segments(body)
 
 

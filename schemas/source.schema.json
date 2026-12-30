@@ -43,7 +43,23 @@
     },
     "source_type": {
       "type": "string",
-      "enum": ["web", "academic", "documentation", "code", "news", "government", "book"]
+      "enum": ["web", "academic", "documentation", "code", "news", "government", "book", "forum"]
+    },
+    "provenance": {
+      "type": "object",
+      "description": "Forum sources only: which archive, request and retrieval produced the first saved copy, and the date range of data the archive stated (null when it states none)",
+      "required": ["archive", "archive_name", "query", "retrieved_at", "data_first", "data_through", "raw_sha256", "raw_files"],
+      "properties": {
+        "archive": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+        "archive_name": { "type": "string" },
+        "query": { "type": "string" },
+        "retrieved_at": { "type": "string", "format": "date-time" },
+        "data_first": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "data_through": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "raw_sha256": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" } },
+        "raw_files": { "type": "array", "items": { "type": "string", "pattern": "^snapshots/[0-9a-f]{16}\\.raw\\.[1-9]\\d*\\.json$" } }
+      },
+      "additionalProperties": false
     },
     "metadata_status": {
       "type": "string",

@@ -27,6 +27,7 @@ from bibliography import (  # noqa: E402
     reader_facing_text,
     split_bibliography,
 )
+from forum_sources import is_forum_entry, split_forum_note  # noqa: E402
 from md_to_html import convert_markdown_to_html, _convert_content_section  # noqa: E402
 from render_lib import load_json_or_exit  # noqa: E402
 from validate_report import FORMATS, DEFAULT_FORMAT  # noqa: E402
@@ -1165,6 +1166,11 @@ def _parse_bib_numbered(text):
     url = url_m.group(1).rstrip(".,);") if url_m else None
     text2 = text.replace(url_m.group(1), " ", 1) if url_m else text
     qm = _QUOTED_TITLE_RE.search(text2.strip())
+    if qm and is_forum_entry(text):
+        # The label and the provenance line go to the row's note, whole;
+        # the subreddit and date before them stand where a publisher does.
+        origin, note = split_forum_note(text2.strip()[qm.end():])
+        return {"title": qm.group(1), "url": url, "publisher": origin, "note": note}
     raw = _bib_raw_segments(text2)
     segs = [s for s in raw if not _BIB_DATE_SEG_RE.fullmatch(s)]
     head_date = _bib_head_date(raw)

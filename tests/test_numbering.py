@@ -59,13 +59,25 @@ SOURCES = [
     ('delta', 'https://example.com/delta', 'Delta Drafts', 'Never cited by any fixture report', '2021'),
 ]
 
+# The three sources tests/fixtures/sources_heading/quick_brief_sources.md
+# names, in the order that report numbers them.
+DRIP_SOURCES = [
+    ('drip-water-use', 'https://example.org/drip-water-use', 'Merriam, L.',
+     'Drip versus sprinkler water use in small plots', '2024'),
+    ('foliar-disease', 'https://example.org/foliar-disease', 'Okafor, T.',
+     'Foliar disease under overhead watering', '2023'),
+    ('drip-trial', 'https://example.org/drip-trial', 'Vance, P.',
+     "A community garden's two-season drip trial", '2025'),
+]
 
-def make_run(tmpdir: str) -> dict:
-    """init-run + register the three fixture sources in registration
-    order alpha, beta, gamma. Returns {key: source_id}."""
+
+def make_run(tmpdir: str, sources=SOURCES) -> dict:
+    """init-run + register the sources in registration order (the
+    three fixture sources alpha, beta, gamma and the uncited delta by
+    default). Returns {key: source_id}."""
     run_json(CM, 'init-run', '--out-dir', tmpdir, '--query', 'exit tickets', '--mode', 'quick')
     ids = {}
-    for key, url, org, title, year in SOURCES:
+    for key, url, org, title, year in sources:
         payload = json.dumps({
             'raw_url': url, 'title': title, 'authors': [org], 'year': year,
         })
@@ -543,6 +555,17 @@ class TestSourcesHeadingRenumber(unittest.TestCase):
         self.assertEqual(vr.returncode, 0, f'{vr.stdout}\n{vr.stderr}')
 
     def test_sources_fixture_round_trips(self):
+        """The '## Sources' fixture names its own three sources, so the run
+        registers those: a map and a bibliography that agree. With the
+        class's unrelated sources the report's entries named sources the
+        records did not, and renumber-report silently swapped in the
+        registered ones; it now refuses that (backlog bug 6, pinned in
+        tests/test_citation_manager.py)."""
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.tmpdir = tempfile.mkdtemp()
+        self.report = os.path.join(self.tmpdir, 'report.md')
+        self.map_path = os.path.join(self.tmpdir, 'display_numbers.json')
+        make_run(self.tmpdir, sources=DRIP_SOURCES)
         run_json(CM, 'assign-display-numbers', '--dir', self.tmpdir)
         self.draft_extract_link(
             os.path.join(SH_FIXTURES, 'quick_brief_sources.md'))
@@ -552,6 +575,13 @@ class TestSourcesHeadingRenumber(unittest.TestCase):
             text = f.read()
         self.assertEqual(text.count('## Sources'), 1)
         self.assertNotIn('## Bibliography', text)
+        # the report's own sources stay, authored text and all
+        self.assertIn('[1] Merriam, L. (2024). "Drip versus sprinkler water '
+                      'use in small plots". https://example.org/drip-water-use',
+                      text)
+        self.assertIn('[3] Vance, P. (2025). "A community garden\'s '
+                      'two-season drip trial". https://example.org/drip-trial',
+                      text)
         vr = self.validate()
         self.assertEqual(vr.returncode, 0, f'{vr.stdout}\n{vr.stderr}')
         # Idempotent: a second renumber leaves the report unchanged.

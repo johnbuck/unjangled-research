@@ -7,7 +7,11 @@ verify_citations_v2.py -- re-fetch each CITED source and confirm:
   2. each direct_quote row attributed to that source appears in the fetched
       visible page text (script, style, template and comments dropped; tags
       stripped; entities decoded; whitespace and quote characters normalised),
-      on word boundaries, case-sensitive
+      on word boundaries, case-sensitive. A quote that misses is compared
+      once more with markdown marks ('**', '__', backticks) stripped from
+      both sides, so a quote copied from rendered markdown ('**2024**')
+      still finds the page's plain text; words are never removed, so a
+      quote with different words still misses
 
 This is the SECOND checker. verify_citations.py checks DOIs and URLs;
 this re-fetches each cited source and checks the quoted text. Disagreements
@@ -77,13 +81,16 @@ from datetime import datetime, timezone
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+from forum_sources import (completed_row, is_forum_source,  # noqa: E402
+                           is_never_fetched, read_thread_records)
 from jsonl_helpers import (SOURCE_ID_PATTERN, StoreLineError,  # noqa: E402
                            append_jsonl, is_source_id,
                            read_jsonl_objects)
 from network_errors import (NO_NETWORK_EXIT, NO_NETWORK_NOTE,  # noqa: E402
-                            is_network_error, no_network)
+                            is_network_error, no_network,
+                            refuse_reddit_redirects)
 
-UA = 'unjangled-research/3.5 (citation-verifier)'
+UA ='unjangled-research/3.5 (citation-verifier)'
 MIN_QUOTE_LEN = 20
 SNAPSHOTS_DIR = 'snapshots'
 SNAPSHOT_LEDGER = 'snapshots.jsonl'
@@ -102,6 +109,12 @@ _INLINE_TAGS = frozenset({
     'strike', 'strong', 'sub', 'sup', 'time', 'tt', 'u', 'var', 'wbr',
 })
 _WS_RE = re.compile(r'\s+')
+# Markdown marks a stored quote may carry when it was copied from
+# rendered markdown rather than from the page: bold ('**'), strong
+# emphasis by underscores ('__') and code spans (backticks). Only the
+# second comparison removes them (strip_md_marks); a single '*' or '_'
+# is a word's own character and stays.
+_MD_MARKS_RE = re.compile(r'`+|\*\*|__')
 _QUOTE_TRANS = str.maketrans({
     '\u201c': '"', '\u201d': '"', '\u2033': '"',
     '\u2018': "'", '\u2019': "'", '\u2032': "'",
@@ -141,6 +154,13 @@ def quote_in_page(quote: str, page: str) -> bool:
     return re.search(pat, page) is not None
 
 
+def strip_md_marks(s: str) -> str:
+    """``s`` without markdown bold, underscore-emphasis and code-span
+    marks ('**', '__', backticks). Words are untouched, so two texts
+    that differ in a word still differ after this."""
+    return _MD_MARKS_RE.sub('', s)
+
+
 def fetch(url: str, timeout: int = 30) -> "tuple[str, int, Exception | None]":
     """Return (body, status, exception). Non-fatal on any error; the
     exception is returned (not raised) so the caller can classify it
@@ -148,6 +168,7 @@ def fetch(url: str, timeout: int = 30) -> "tuple[str, int, Exception | None]":
     survives Python 3.9 (where X | Y on types is a TypeError at def
     time, e.g. under -I runs the version guard cannot intercept)."""
     req = urllib.request.Request(url, headers={'User-Agent': UA})
+    refuse_reddit_redirects()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read(2_000_000).decode('utf-8', errors='replace'), r.status, None
@@ -177,7 +198,9 @@ def snapshot_rel_path(source_id: str) -> "str | None":
     return f'{SNAPSHOTS_DIR}/{source_id}.txt'
 
 
-def write_snapshot(run_dir: str, source_id: str, url: str, text: str) -> "tuple[dict | None, str | None]":
+def write_snapshot(run_dir: str, source_id: str, url: str, text: str,
+                   *, fetched_at: "str | None" = None,
+                   thread: "dict | None" = None) -> "tuple[dict | None, str | None]":
     """The snapshot write path: write <run_dir>/snapshots/<source_id>.txt
     (the page text after its normalisation) and append one
     snapshots.jsonl ledger row (source_id, url, fetched_at, status,
@@ -189,7 +212,10 @@ def write_snapshot(run_dir: str, source_id: str, url: str, text: str) -> "tuple[
     file name and nothing else may become a path -- or when the run
     folder could not be written; the caller decides how to report that.
     This is the one write path: backfill_snapshots.py saves legacy
-    runs' snapshots through it."""
+    runs' snapshots through it, and forum_ingest.py saves archive
+    snapshots, giving ``fetched_at`` the time the archive answered and,
+    for a row registered before the ingest, the ``thread`` record the row
+    lacks."""
     if not is_source_id(source_id):
         return None, (f'source_id {source_id!r} is not a 16-hex id '
                       f'(the schema\'s shape, {SOURCE_ID_PATTERN}) -- no '
@@ -197,11 +223,13 @@ def write_snapshot(run_dir: str, source_id: str, url: str, text: str) -> "tuple[
     row = {
         'source_id': source_id,
         'url': url,
-        'fetched_at': datetime.now(timezone.utc).isoformat(),
+        'fetched_at': fetched_at or datetime.now(timezone.utc).isoformat(),
         'status': 'ok',
         'content_sha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
         'file': snapshot_rel_path(source_id),
     }
+    if thread is not None:
+        row['thread'] = thread
     try:
         os.makedirs(os.path.join(run_dir, SNAPSHOTS_DIR), exist_ok=True)
         with open(os.path.join(run_dir, SNAPSHOTS_DIR,
@@ -255,6 +283,11 @@ exists, quotes are checked against the saved copy, so exit 4 fires
 only when no snapshot covered a checked source. Only a source_id in
 the schema's shape (16 lowercase hex characters) names a snapshot
 file; a row with any other id is refused before any fetch.
+
+A stored quote that is not found on the page is compared once more
+with markdown marks ('**', '__', backticks) stripped from both sides,
+so a quote copied from rendered markdown still verifies; words are
+never removed, so a quote with different words is still a miss.
 
 Only the sources in the run's display_numbers.json are checked; uncited
 registered sources are counted as uncited (not checked). Without that
@@ -348,6 +381,8 @@ map every registered source is checked and a NOTE says so.
     # checked against a saved copy (a fetch failed, the copy existed).
     snapshots_saved = 0
     snapshot_checked = 0
+    # Cited forum sources with no saved copy: each fails the run by name.
+    forum_missing: list = []
     # E2-R1 accounting: every fetch of a checked source is one attempt;
     # the ones that failed with a network error feed the shared rule.
     net_attempts = 0
@@ -364,8 +399,18 @@ map every registered source is checked and a NOTE says so.
     def check_quotes(src: dict, sid, page: str, snapshot) -> None:
         """Check one source's direct quotes against one page text -- the
         live page or a saved snapshot -- recording each result row with
-        the snapshot file the check used (None when none was saved)."""
+        the snapshot file the check used (None when none was saved).
+
+        Quote and page go through norm_text alike: a saved forum
+        thread keeps its authors' line breaks, non-breaking spaces and
+        curly quotes. On a miss the two are compared once
+        more with markdown marks ('**', '__', backticks) stripped from
+        both sides: a quote copied from rendered markdown keeps the
+        marks, while a rendered page carries them as tags that
+        page_text dropped, so '**2024**' is the page's '2024'. Words are
+        never removed, so a quote with different words still misses."""
         nonlocal skipped_short
+        page = norm_text(page)
         src_quotes = [e for e in evidence
                       if e.get('source_id') == sid and e.get('evidence_type') == 'direct_quote']
         for q_row in src_quotes:
@@ -379,6 +424,10 @@ map every registered source is checked and a NOTE says so.
                           f'(under {MIN_QUOTE_LEN} characters) — skipped, not a miss')
                 continue
             ok = quote_in_page(q, page)
+            if not ok:
+                bare = strip_md_marks(q)
+                if bare:
+                    ok = quote_in_page(bare, strip_md_marks(page))
             results.append({'source_id': sid, 'evidence_id': q_row['evidence_id'],
                             'status': 'verified' if ok else 'MISS',
                             'snapshot': snapshot})
@@ -410,6 +459,33 @@ map every registered source is checked and a NOTE says so.
             emit_note(f'NOTE: {label(src)} uncited — not checked')
             continue
         check_list.append(src)
+        if is_never_fetched(src):
+            # No request: the saved copy is the only thing to check.
+            forum = is_forum_source(completed_row(src, read_thread_records(args.dir)))
+            saved = read_snapshot(args.dir, sid)
+            if saved is not None:
+                snapshot_checked += 1
+                why = ('forum source — quotes checked against the archive '
+                       'snapshot' if forum else 'reddit.com is never requested '
+                       '— quotes checked against the saved snapshot')
+                emit_note(f'NOTE: {label(src)} {why}, no request made')
+                check_quotes(src, sid, saved, snapshot_rel_path(sid))
+            elif forum:
+                forum_missing.append(sid)
+                results.append({'source_id': sid, 'url': url[:80],
+                                'status': 'no snapshot', 'snapshot': None})
+                emit_note(f'ERROR: {label(src)} is a forum source with no saved '
+                          'snapshot — run forum_ingest.py on its raw capture; '
+                          'its quotes were not checked')
+            else:
+                unreachable += 1
+                results.append({'source_id': sid, 'url': url[:80],
+                                'status': 'unreachable (reddit.com is never '
+                                          'requested)', 'snapshot': None})
+                emit_note(f'NOTE: {label(src)} unreachable (reddit.com is never '
+                          'requested) — quotes not checked; to check them, '
+                          'register the thread with forum_ingest.py')
+            continue
         if not url.startswith('http'):
             results.append({'source_id': sid, 'url': url,
                             'status': 'skipped (non-http)',
@@ -459,7 +535,8 @@ map every registered source is checked and a NOTE says so.
     report = {
         'run_dir': os.path.abspath(args.dir),
         'sources_checked': len(check_list),
-        'reachable': len(check_list) - unreachable - snapshot_checked,
+        'reachable': (len(check_list) - unreachable - snapshot_checked
+                      - len(forum_missing)),
         'unreachable': unreachable,
         'skipped_short_quotes': skipped_short,
         'fidelity_misses': len(misses),
@@ -479,8 +556,8 @@ map every registered source is checked and a NOTE says so.
     # checked, so "citations could not be checked" would be false and the
     # covered/uncovered split is a NOTE instead; then today's rules.
     all_fetches_net_failed = no_network(net_attempts, net_failures)
-    hit_no_network = (not missing_ids and snapshot_checked == 0
-                      and all_fetches_net_failed)
+    hit_no_network = (not missing_ids and not forum_missing
+                      and snapshot_checked == 0 and all_fetches_net_failed)
     if hit_no_network:
         report['no_network'] = True
 
@@ -514,7 +591,7 @@ map every registered source is checked and a NOTE says so.
             f'no-network result: citations were partially checked. Deliver '
             f'the report and tell the user which quotes were verified from '
             f'the saved copies.')
-    if missing_ids:
+    if missing_ids or forum_missing:
         sys.exit(1)
     if misses:
         sys.exit(1)

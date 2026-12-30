@@ -146,6 +146,10 @@
           "title": { "type": "string" },
           "url": { "type": ["string", "null"] },
           "publisher": { "type": ["string", "null"] },
+          "note": {
+            "type": "string",
+            "description": "Optional, forum sources only. The entry's label and provenance sentences, unchanged; renderers print them with the row"
+          },
           "authors": {
             "type": ["string", "null"],
             "description": "Optional. The entry's own author segment as written ('Wikipedia', 'Lee, K. & Park, M.'), read from the entry's author/year head and never from its title; null when the entry states none in a form the builder can tell"

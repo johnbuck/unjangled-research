@@ -43,6 +43,7 @@ ATTRIBUTION = os.path.join(ROOT, "ATTRIBUTION.md")
 # jsonl_helpers.py is the sweep's shared JSON/JSONL helper module.
 INTERNAL_MODULES = [
     "bibliography.py",
+    "forum_sources.py",
     "jsonl_helpers.py",
     "motif.py",
     "python_guard.py",

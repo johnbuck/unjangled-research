@@ -32,8 +32,41 @@ except ModuleNotFoundError:  # python -I / -P: script dir not on sys.path
     pass
 
 import errno
+import os
 import socket
 import sys
+import urllib.error
+import urllib.request
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:  # python -I / -P: script dir not on sys.path
+    sys.path.insert(0, _HERE)
+from forum_sources import is_reddit_url  # noqa: E402
+
+REDDIT_REDIRECT = 'redirects to Reddit, which is never requested'
+
+
+class RedditRedirect(urllib.error.URLError):
+    """A server answered with a redirect to Reddit, and it was not followed.
+    The URL counts as not checked."""
+
+    def __init__(self):
+        super().__init__(REDDIT_REDIRECT)
+
+
+class _NoRedditRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if is_reddit_url(newurl):
+            fp.close()
+            raise RedditRedirect()
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def refuse_reddit_redirects():
+    """Make urllib.request.urlopen raise RedditRedirect instead of following
+    a redirect to Reddit. Both citation verifiers call it before a request."""
+    urllib.request.install_opener(urllib.request.build_opener(_NoRedditRedirect))
+
 
 # The errnos that mean "no route to any network": ENETUNREACH and
 # EHOSTUNREACH (101/113 on Linux, 51/64 on macOS).

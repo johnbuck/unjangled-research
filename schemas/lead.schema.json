@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Lead",
+  "description": "One point a forum source raised and what the search for a primary source found, as one row of a run's leads.jsonl. The latest row of a lead_id is the record. lead_id = sha256(source_id + normalised point)[:16].",
+  "type": "object",
+  "required": ["lead_id", "source_id", "point", "searches", "outcome", "primary_source_ids", "recorded_at"],
+  "properties": {
+    "lead_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "sha256(source_id + normalised point)[:16]"
+    },
+    "source_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "The forum source in sources.jsonl the lead comes from"
+    },
+    "point": {
+      "type": "string",
+      "description": "The point the thread raised"
+    },
+    "searches": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "The queries run to find a primary source"
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["found", "none_found"]
+    },
+    "primary_source_ids": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
+      "description": "Registered sources off Reddit that carry the point; empty when none_found"
+    },
+    "recorded_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false
+}

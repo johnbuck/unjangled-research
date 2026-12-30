@@ -33,6 +33,18 @@
       "type": "string",
       "pattern": "^snapshots/[0-9a-f]{16}\\.txt$",
       "description": "Path of the saved page text relative to the run dir"
+    },
+    "thread": {
+      "type": "object",
+      "description": "Written by forum_ingest.py only for a Reddit row registered before the ingest: what that row lacks, since sources.jsonl is never rewritten. Readers take a blank title or date and the provenance from here.",
+      "required": ["provenance"],
+      "properties": {
+        "title": {"type": "string"},
+        "year": {"type": ["string", "null"]},
+        "published_at": {"type": ["string", "null"]},
+        "provenance": {"type": "object", "description": "The provenance object of source.schema.json"}
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false

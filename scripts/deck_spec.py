@@ -80,7 +80,7 @@ LAYOUT_FIELDS = {
     "bars": ({"title", "bars"}, {"eyebrow", "note"}),
     "facet": ({"title"}, {"eyebrow", "sides", "bullets"}),
     "quote": ({"quote"}, {"title", "eyebrow", "attribution"}),
-    "sources": ({"title", "sources"}, {"eyebrow", "more_sources"}),
+    "sources": ({"title", "sources"}, {"eyebrow", "more_sources", "more_forum"}),
     "closing": ({"headline", "steps"}, {"eyebrow"}),
 }
 COMMON_FIELDS = ("notes", "section")
@@ -264,11 +264,12 @@ def _check_sides(value, where):
 
 
 def _check_sources(value, where):
-    return _entries(value, where, 1, 12, ("n", "title"), ("publisher", "url"), {
+    return _entries(value, where, 1, 12, ("n", "title"), ("publisher", "url", "note"), {
         "n": lambda v, w: _citation(v, w),
         "title": lambda v, w: _string(v, w, limit=70),
         "publisher": lambda v, w: _string(v, w, limit=60),
         "url": _http_url,
+        "note": lambda v, w: _string(v, w, limit=300),
     })
 
 
@@ -299,6 +300,13 @@ def _check_more_sources(value, where):
     return value
 
 
+def _check_more_forum(value, where):
+    if not isinstance(value, list) or not all(
+            isinstance(n, int) and not isinstance(n, bool) and n >= 1 for n in value):
+        raise DeckError(f"{where}: expected a list of citation numbers, got {value!r}")
+    return value
+
+
 # Content-field checks shared by name across layouts; limits mirror the schema.
 FIELD_CHECKS = {
     "eyebrow": lambda v, w: _string(v, w, limit=120),
@@ -319,6 +327,7 @@ FIELD_CHECKS = {
     "sides": _check_sides,
     "sources": _check_sources,
     "more_sources": _check_more_sources,
+    "more_forum": _check_more_forum,
     "steps": lambda v, w: _string_list(v, w, 1, 5, 120),
     "date": lambda v, w: _string(v, w, limit=80),
 }
@@ -491,9 +500,12 @@ def slides_from_plan(model):
         else:  # sources
             slides.append({"layout": "sources", "title": spec["title"], **base,
                            "sources": [{"n": s["n"], "title": s["title"],
-                                        "publisher": s["publisher"], "url": s["url"]}
+                                        "publisher": s["publisher"], "url": s["url"],
+                                        **({"note": s["note"]} if s.get("note") else {})}
                                        for s in spec["sources"]],
-                           "more_sources": spec["more_sources"]})
+                           "more_sources": spec["more_sources"],
+                           **({"more_forum": spec["more_forum"]}
+                              if spec.get("more_forum") else {})})
     deck = {"title": cover["title"], "subtitle": cover["subtitle"],
             "date": cover["date"], "eyebrow": cover["eyebrow"], "slides": slides}
     return validate_deck(deck)

@@ -25,7 +25,11 @@ Inherited components, with modifications noted:
 - `scripts/citation_manager.py`: modified — display numbers are assigned in
   citation order (`assign-display-numbers --cited-order`),
   `renumber-report` rewrites markers and bibliography together, and
-  `export-bibliography` writes a markdown bibliography.
+  `export-bibliography` writes a markdown bibliography. `renumber-report`
+  exits 1 without writing when the report's bibliography names, at a
+  number, another source than the saved display-number map gives it
+  (the error names each such number, both sources and the repair), and
+  reads any `scheme://` locator (`file://` included) as an entry's URL.
 - `scripts/extract_claims.py`: bibliography entries are no longer parsed as
   claims; the split now comes from the shared rule in
   `scripts/bibliography.py`.
@@ -50,7 +54,9 @@ Inherited components, with modifications noted:
 - `scripts/verify_citations.py`: modified — parses the bibliography through
   the shared rule in `scripts/bibliography.py` (every entry form) and fails
   on bad results by default; `--strict` also fails entries verified by
-  neither DOI nor URL.
+  neither DOI nor URL. An entry whose only locator is not http(s) (a
+  local `file://` path) is reported as not checked — never suspicious —
+  and sits outside the half-verified share.
 - `scripts/verify_html.py`: modified — still the upstream pipeline's
   post-render completeness gate (the 199-bio pipeline ran it after the HTML
   template fill), rewritten for the themed renderer: the delivered HTML is
@@ -157,7 +163,9 @@ font is embedded as WOFF in each theme's `fonts.css`.
   re-fetches sources and matches direct quotes on the fetched page's
   visible text (script, style, template and comment code dropped, tags
   stripped, entities decoded, whitespace and quote characters normalised,
-  word boundaries, case-sensitive), failing when nothing was checked.
+  word boundaries, case-sensitive; a quote that misses is compared once
+  more with markdown marks — `**`, `__`, backticks — stripped from both
+  sides), failing when nothing was checked.
 - `scripts/trace_citation.py`: citation trace — walks one report citation
   `[N]` through the run's display-number map (registration order as the
   legacy fallback) to the source row, its evidence rows and the saved
@@ -167,6 +175,17 @@ font is embedded as WOFF in each theme's `fonts.css`.
   legacy runs — fetches a run's cited sources and saves their page text
   through the quote-fidelity gate's write path, skipping sources that
   already have a snapshot unless `--refresh` re-fetches them.
+- `scripts/forum_ingest.py`: offline ingest of one saved Reddit thread —
+  a `forum` source with provenance, a readable snapshot and the raw
+  archive answers beside it.
+- `scripts/forum_sources.py`: the forum source rules the ingest command,
+  the registry, the gates and the trace share.
+- `scripts/lead_store.py`: the lead records of a run — one row per point a
+  forum source raised and what the search for a primary source found —
+  with `schemas/lead.schema.json`.
+- `reference/reddit-archives.md`: how to find, fetch and save Reddit items
+  from archives — the source order, the request budget, and the lines a
+  report carries when something could not be had.
 - `scripts/readability_check.py`, `scripts/readability_window_check.py`:
   readability gate (shared bibliography rule; each bullet counts as its
   own sentence) and its threshold-transfer check.
@@ -191,8 +210,9 @@ font is embedded as WOFF in each theme's `fonts.css`.
   runs the documented chain steps on a run folder in order (the render
   steps only when intake chose the HTML report), maps each gate's
   documented exit codes, applies the no-network note and `qa_notes`
-  rules itself, forwards the below-floor escape, and fails the run as a
-  unit.
+  rules itself, forwards the below-floor escape, fails the run as a
+  unit, and refuses to run once its 3 retry cycles are used until the
+  operator removes its state file.
 - `scripts/library.py`: the run library — rebuilds `library.jsonl` at a
   runs root from a scan of its run folders (the saved output location's
   root by default, `--root` anywhere) and finds related runs by
@@ -211,8 +231,13 @@ font is embedded as WOFF in each theme's `fonts.css`.
   `tests/test_source_evaluator.py`, `tests/test_validate_report.py`,
   `tests/test_verify_citations.py`, `tests/test_verify_citations_v2.py`,
   `tests/test_trace_citation.py`, `tests/test_backfill_snapshots.py`,
-  `tests/test_library.py`
-  and `tests/schema_validator.py`; `tests/test_research_engine.py` from
+  `tests/test_library.py`, `tests/test_forum_ingest.py` with
+  `tests/forum_helpers.py` and `tests/fixtures/forum/`,
+  `tests/test_forum_gates.py`, `tests/test_forum_trace.py`,
+  `tests/test_lead_store.py`, `tests/test_forum_label.py`,
+  `tests/test_reddit_only.py`, `tests/test_forum_outputs.py`,
+  `tests/test_forum_docs.py`, `tests/test_forum_pullpush.py`, and
+  `tests/schema_validator.py`; `tests/test_research_engine.py` from
   this initiative's research-engine repair; the documentation-contract
   tests `tests/test_*_docs.py` and `tests/test_attribution.py`.
 

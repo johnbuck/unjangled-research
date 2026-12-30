@@ -18,7 +18,7 @@ Every load-bearing statement — numbers, quotes, contested claims, anything a r
 The Q4 revenue increased by 23% quarter-over-quarter [4].
 ```
 
-An evidence row must exist for the quoted figure; `verify_citations_v2.py` re-fetches the source and matches the quote against the visible page text (tags stripped, entities decoded, whitespace and quote characters normalised).
+An evidence row must exist for the quoted figure; `verify_citations_v2.py` re-fetches the source and matches the quote against the visible page text (tags stripped, entities decoded, whitespace and quote characters normalised; a quote that misses is compared once more with markdown marks — `**`, `__`, backticks — stripped from both sides, so the words must match and the marks need not).
 
 `evidence_store.py add` requires an `evidence_type` — one of `direct_quote`, `paraphrase`, `data_point`, `figure_reference`, `methodology` — and rejects the row (exit 1, JSON error on stderr) on a missing or unknown value, or on a `source_id` that is not registered in the run's `sources.jsonl`. Only `direct_quote` rows are quote-matched against the page, so label paraphrases as `paraphrase`.
 
@@ -81,6 +81,7 @@ Entry rules:
 - Entries are in first-citation order. The gates do not check the order; the numbering commands produce it. After `extract_claims.py extract` and `verify_claim_support.py link` have run on the current report, `python3 scripts/citation_manager.py renumber-report --dir [folder]` rewrites the report's `[N]` markers and regenerates its bibliography in first-citation order in one step. It reads `[folder]/report.md`; pass `--report [path]` for another file. The full sequence is in the gate chain linked below
 - `python3 scripts/citation_manager.py export-bibliography --dir [folder] --style markdown` prints the same entries to stdout in the export format `[N] Author (Year). "Title". URL`. The author segment is omitted when the source row has no `authors`. The year is the source row's `year` field, `(n.d.)` when it is empty; `published_at` does not feed it, so pass `year` to `register-source` as well. A trailing period is stripped from the title, and the URL is bare
 - The numbering state is the run's `display_numbers.json`, a flat `{source_id: display_number}` map. `assign-display-numbers` saves it in registration order (provisional), or in first-citation order with `--cited-order`; `renumber-report` saves the final cited-order map. `verify_claim_support.py link` resolves each `[N]` through it. A map that is not valid JSON or is valid JSON but not an object is refused by every command that reads it — one `{"error": ...}` line, exit 1, nothing written — so delete or fix the file, then run `assign-display-numbers` to write a fresh map
+- The report's `[N]` markers and its bibliography must use the map's numbering. When the report's existing entry at a number names another source than the map gives that number — a bibliography written in another order than the sources were registered, or a number guessed for a source registered late — `renumber-report` exits 1 with one error line naming every such `[N]`, the source the report lists, the source the records give and the repair, and writes nothing. Make the report and the map agree (cite each source under the number the map gives it, or correct `display_numbers.json` to the report's own numbering), then re-run the chain from step 1. A bibliography `renumber-report` wrote never trips this, on a re-run or after sources are added or citations reordered, and a `file://` locator is read like any URL
 
 **Gate wiring:** `python3 scripts/validate_report.py --report [path] --format [format] --manifest [run_dir]/run_manifest.json` fails the report (exit 1) when an inline `[N]` has no bibliography entry, a bibliography entry is cited nowhere in the body, bibliography numbering has gaps, or the bibliography holds fewer sources than the format's floor; word targets remain warnings that still pass. `--allow-below-floor "<reason>"` is the one below-floor escape: the run passes with a WARN naming the count, the format, the floor and the reason, and with `--manifest` records the justification in `qa_notes` as `below floor justified: <reason>` (set when null, appended after `; `). Always pass `--manifest`: without it the contested-facets gate is skipped.
 
@@ -102,7 +103,7 @@ For block quotes:
 > — Product Meeting Notes, Oct 2025 [3]
 ```
 
-Direct quotes must exist as evidence rows: the quote in the report matches the `quote` field of a row in `evidence.jsonl` (re-fetched and matched against the visible page text by `verify_citations_v2.py`); the row holds the evidence ID, not the prose.
+Direct quotes must exist as evidence rows: the quote in the report matches the `quote` field of a row in `evidence.jsonl` (re-fetched and matched against the visible page text by `verify_citations_v2.py`; markdown marks such as `**` and backticks in the stored quote are ignored on a second comparison, the words are not); the row holds the evidence ID, not the prose.
 
 ## Data Citations
 
@@ -145,9 +146,33 @@ Find the runs to link with the run library: `python3 scripts/library.py find --t
 
 Evidence from a prior run is never cited directly: re-register the source and re-capture the quote into the current run's stores first (consult freely, re-capture to cite).
 
-Any run's citations — the current run's or a prior run's — stay walkable after delivery: `python3 scripts/trace_citation.py --dir [run_dir] --citation N` prints the whole chain from the display number to the saved copy: the source row (title, URL, registered_at), every evidence row citing it (quote, evidence type, locator), and the snapshot (path, fetch time, content hash). The walk reads run-folder files only — no network, nothing written. A run without a saved snapshot (legacy runs predate them) ends at the live URL with `NOTE: no snapshot saved (run predates snapshots)` and the same exit code.
+Any run's citations — the current run's or a prior run's — stay walkable after delivery: `python3 scripts/trace_citation.py --dir [run_dir] --citation N` prints the whole chain from the display number to the saved copy: the source row (title, URL, registered_at), every evidence row citing it (quote, evidence type, locator), and the snapshot (path, fetch time, content hash). The walk reads run-folder files only — no network, nothing written. A run without a saved snapshot (legacy runs predate them) ends at the live URL with `NOTE: no snapshot saved (run predates snapshots)` and the same exit code. A forum source adds its provenance line and each raw capture with its sha256; a missing snapshot, or a capture that is gone or changed, is named in a `NOTE:` with its repair, still exit 0, and nothing is ever requested from reddit.com.
 
-A legacy run gains its snapshots on request: `python3 scripts/backfill_snapshots.py --dir [run_dir]` fetches the run's cited sources (the same set the trace walks) and saves each reachable one through the gate's own write path — a `snapshots/<source_id>.txt` file plus a `snapshots.jsonl` ledger row, in exactly the format a live gate run writes. A source that already has a snapshot is skipped, so re-runs change nothing for it, while a source with no snapshot (an earlier backfill's unreachable one) is retried; `--refresh` re-fetches the already-snapshotted sources, refreshing their files and appending ledger rows. Unreachable and non-http sources are named and save nothing, the run's stores are untouched, and after a backfill the trace ends at the snapshot instead of the no-snapshot note. A source whose `source_id` is not a 16-hex id (`^[0-9a-f]{16}$`, the schema's shape — only such an id names a snapshot file) is named in one NOTE and skipped, never fetched; the gate refuses such a row at its read instead.
+A legacy run gains its snapshots on request: `python3 scripts/backfill_snapshots.py --dir [run_dir]` fetches the run's cited sources (the same set the trace walks) and saves each reachable one through the gate's own write path — a `snapshots/<source_id>.txt` file plus a `snapshots.jsonl` ledger row, in exactly the format a live gate run writes. A source that already has a snapshot is skipped, so re-runs change nothing for it, while a source with no snapshot (an earlier backfill's unreachable one) is retried; `--refresh` re-fetches the already-snapshotted sources, refreshing their files and appending ledger rows. Unreachable and non-http sources are named and save nothing, the run's stores are untouched, and after a backfill the trace ends at the snapshot instead of the no-snapshot note. A source whose `source_id` is not a 16-hex id (`^[0-9a-f]{16}$`, the schema's shape — only such an id names a snapshot file) is named in one NOTE and skipped, never fetched; the gate refuses such a row at its read instead. Forum sources and reddit.com links are never fetched by the backfill: a forum snapshot comes from `forum_ingest.py`.
+
+## Forum (Reddit) sources
+
+A thread saved with `forum_ingest.py` is cited by number like any source. `renumber-report` and `export-bibliography` write its entry; do not type or edit it. The entry gives the title, `r/<subreddit>`, the post's date, a label while the source is not corroborated, the archive the text came from with its retrieval date, and the thread's permalink. It names no user. Square brackets, double quotes and markdown marks in a title are swapped for plain characters, and link schemes are dropped; the snapshot keeps the title as posted. A quote from a comment takes that comment's permalink as its evidence `locator`; the comment is not a separate source.
+
+When quoting a thread, copy quotes from the snapshot text, not from rendered text: the quote check compares against `snapshots/<source_id>.txt`. The snapshot's header lines (`thread:`, `title:`, `[comment] id=...` and the like) are the skill's own, so never quote a header line as if a person had said it.
+
+A thread registered before it was saved, by hand or as a web page, is completed by the same `forum_ingest.py` command: its row is kept and becomes a forum source.
+
+### Leads and the label
+
+Threads are found and fetched through the [Reddit archive recipe](../reference/reddit-archives.md): the archive store first, then Arctic Shift, then PullPush. It also gives the one-line notes a report carries when an item cannot be had, when no archive answers, or when the archive's data ends before the question does.
+
+Every forum result is a lead: a pointer to primary sources. A claim a Reddit user made needs no exhaustive check, because the entry says it came from Reddit. For each point you take from a thread, look for a primary source, then stop: the bound for one lead, in search queries, is quick 1, standard 2, deep 3, ultradeep 5. Record what happened:
+
+```sh
+python3 scripts/lead_store.py add --dir [folder] --json '{"source_id": "<forum source id>", "point": "<the point>", "searches": ["<query>"], "outcome": "found", "primary_source_ids": ["<id>"]}'
+```
+
+`outcome` is `found` or `none_found`. A `found` lead names at least one registered source that is neither a forum page nor on Reddit; `none_found` names none. When a lead is found, cite the primary source for that claim. If you drop a source that a lead names as its primary and no other registered source states the point, record that lead again as `none_found`. A lead whose primary sources are all gone from `sources.jsonl` stops counting by itself.
+
+The records decide the label. The HTML report, the PDF, the deck and the .pptx print the label and the provenance line with the source in their sources list.
+
+A forum source with at least one lead, each last recorded as `found`, is corroborated: no label, rated 65, and it counts toward the source floor. Any other forum source carries "Forum source, not fully corroborated" in the sources list, rates 50 and does not count toward the floor. Do not type the label yourself or remove it; after recording a lead, run `renumber-report` again. The label never blocks a report.
 
 ## Citation Validation (final pass, local and structural)
 

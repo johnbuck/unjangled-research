@@ -69,6 +69,7 @@ from bibliography import (  # noqa: E402,F401
     count_refs,
     reader_facing_text,
 )
+from forum_sources import without_searched_table  # noqa: E402
 
 __all__ = [
     "body_before_bibliography",
@@ -194,6 +195,8 @@ def terminated_body(body: str) -> str:
 
 
 def measure(text: str) -> dict:
+    # thirty rows with no full stop would read as one very long sentence
+    text = without_searched_table(text)
     body = body_before_bibliography(text)  # calibrated citation-density window
     reader_facing = reader_facing_text(text)  # whole doc minus bib entries
     internals = INTERNALS_RE.findall(reader_facing)

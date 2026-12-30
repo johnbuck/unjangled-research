@@ -76,7 +76,8 @@ from deck_spec import DeckError, load_deck, validate_deck  # noqa: E402
 from motif import motif  # noqa: E402
 from pptx_lib import Presentation, logo_payload  # noqa: E402
 from render_lib import default_out_path, load_json_or_exit  # noqa: E402
-from slide_plan import FORMAT_DISPLAY, plan_slides, stat_parts  # noqa: E402
+from slide_plan import (FORMAT_DISPLAY, more_sources_line, plan_slides,  # noqa: E402
+                        stat_parts)
 from theme import footer_label, load_theme, motif_settings  # noqa: E402
 
 # 1280x720-grid layout, in deck CSS units (cqw = 1% of 1280 = 12.8px):
@@ -312,7 +313,12 @@ def _sources_slide(pres, spec, deck_title, theme):
         runs.append(title_run)
         if src.get("publisher"):
             runs.append({"text": f" — {src['publisher']}", "size": 10, "color": "muted"})
-        paras.append({"runs": runs, "line_spacing": 1.15, "space_after": 8})
+        note = src.get("note")
+        paras.append({"runs": runs, "line_spacing": 1.15,
+                      "space_after": 1 if note else 8})
+        if note:
+            paras.append({"runs": [{"text": note, "size": 8.5, "color": "muted"}],
+                          "line_spacing": 1.15, "space_after": 8})
     if paras:
         slide.text_box(MARGIN_X, 202, CONTENT_W, 420, paras,
                        autofit=True, name="Sources")
@@ -323,7 +329,8 @@ def _sources_slide(pres, spec, deck_title, theme):
                        name="No sources note")
     if spec.get("more_sources"):
         slide.text_box(MARGIN_X, 630, CONTENT_W, 24,
-                       [{"text": f"+{spec['more_sources']} more in the full report",
+                       [{"text": more_sources_line(spec["more_sources"],
+                                                   spec.get("more_forum") or ()),
                          "size": 9.5, "color": "muted"}],
                        name="More sources")
     _footer(slide, spec, deck_title, theme)
@@ -456,6 +463,7 @@ def _deck_sources_slide(pres, slide, deck, deck_title, theme, n):
     spec = _spec_of(slide, deck, n)
     spec["sources"] = slide["sources"]
     spec["more_sources"] = slide.get("more_sources") or 0
+    spec["more_forum"] = slide.get("more_forum") or []
     _sources_slide(pres, spec, deck_title, theme)
 
 
